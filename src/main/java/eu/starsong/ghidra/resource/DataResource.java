@@ -57,7 +57,10 @@ public class DataResource implements Resource {
 
         List<DataDto> data = dataService.list(program, filter);
 
-        var result = Paginator.paginate(data, pagination, "/data")
+        var result = Paginator.paginate(data, pagination, Paginator.withFilters("/data",
+                "label", ctx.queryParam("label"),
+                "label_contains", ctx.queryParam("label_contains"),
+                "type", ctx.queryParam("type")))
             .withItemLinks(d -> Links.builder()
                 .self("/data/{}", d.address())
                 .link("memory", "/memory/{}", d.address())
@@ -82,7 +85,8 @@ public class DataResource implements Resource {
                 .toList();
         }
 
-        var result = Paginator.paginate(strings, pagination, "/strings")
+        var result = Paginator.paginate(strings, pagination,
+            Paginator.withFilters("/strings", "filter", filter))
             .withItemLinks(d -> Links.builder()
                 .self("/data/{}", d.address())
                 .build());

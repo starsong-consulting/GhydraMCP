@@ -2,6 +2,7 @@ package eu.starsong.ghidra.server;
 
 import eu.starsong.ghidra.api.ApiConstants;
 import eu.starsong.ghidra.hateoas.Response;
+import eu.starsong.ghidra.middleware.AuthHandler;
 import eu.starsong.ghidra.middleware.CorsHandler;
 import eu.starsong.ghidra.middleware.ErrorHandler;
 import ghidra.framework.plugintool.PluginTool;
@@ -124,7 +125,16 @@ public class GhydraServer {
     // -------------------------------------------------------------------------
 
     private void configureMiddleware() {
+        // Authentication runs first, so an unauthenticated request never reaches a handler
+        // (and never gets CORS headers). It is a no-op unless a token is configured.
+        app.before(new AuthHandler());
         app.before(new CorsHandler());
+
+        // Answer CORS preflight explicitly: without an OPTIONS route Javalin answers 404,
+        // and a browser only treats a 2xx preflight as success, so every cross-origin
+        // POST/PATCH/DELETE (and any GET carrying X-Request-ID) was blocked before it was
+        // ever sent. The before-handler above has already set the Allow-* headers.
+        app.options("/*", ctx -> ctx.status(HttpStatus.NO_CONTENT));
 
         app.exception(GhidraContext.NoProgramException.class, (e, ctx) -> {
             ctx.status(HttpStatus.SERVICE_UNAVAILABLE);
@@ -141,8 +151,20 @@ public class GhydraServer {
             ctx.json(Response.error(ctx, port, e.errorCode(), e.getMessage()).build());
         });
 
+        app.exception(UnauthorizedException.class, (e, ctx) -> {
+            ctx.status(HttpStatus.UNAUTHORIZED);
+            ctx.json(Response.error(ctx, port, "UNAUTHORIZED", e.getMessage()).build());
+        });
+
         app.exception(BadRequestException.class, (e, ctx) -> {
             ctx.status(HttpStatus.BAD_REQUEST);
+            ctx.json(Response.error(ctx, port, e.errorCode(), e.getMessage()).build());
+        });
+
+        // The request is well formed but the current program state refuses it
+        // (for example deleting a data type that is still referenced).
+        app.exception(ConflictException.class, (e, ctx) -> {
+            ctx.status(HttpStatus.CONFLICT);
             ctx.json(Response.error(ctx, port, e.errorCode(), e.getMessage()).build());
         });
 
@@ -236,6 +258,30 @@ public class GhydraServer {
 
         public String errorCode() {
             return errorCode;
+        }
+    }
+
+    public static class ConflictException extends RuntimeException {
+        private final String errorCode;
+
+        public ConflictException(String message) {
+            this(message, "CONFLICT");
+        }
+
+        public ConflictException(String message, String errorCode) {
+            super(message);
+            this.errorCode = errorCode;
+        }
+
+        public String errorCode() {
+            return errorCode;
+        }
+    }
+
+    /** Thrown by the optional token auth when the bearer token is missing or wrong. */
+    public static class UnauthorizedException extends RuntimeException {
+        public UnauthorizedException(String message) {
+            super(message);
         }
     }
 }

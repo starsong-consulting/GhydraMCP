@@ -33,6 +33,9 @@ public class XrefResource implements Resource {
         app.get("/xrefs/calls/from/{address}", ctx -> getCallsFrom(contextFactory.apply(ctx)));
     }
 
+    /** Upper bound for counting matches; beyond it the reported total is capped and flagged. */
+    private static final int HARD_CAP = 100_000;
+
     /**
      * GET /xrefs - Query references with filters
      */
@@ -47,22 +50,28 @@ public class XrefResource implements Resource {
             throw new IllegalArgumentException("Either to_addr or from_addr query parameter is required");
         }
 
-        // Collect enough refs to cover the requested page; collecting only `limit`
-        // made every offset >= limit return an empty page.
+        // Collect enough refs to cover the requested page plus one probe item; collecting
+        // only `limit` made every offset >= limit return an empty page.
         var pagination = ctx.pagination();
-        int budget = (int) Math.min((long) pagination.offset() + pagination.limit(), 100_000L);
+        int budget = (int) Math.min((long) pagination.offset() + pagination.limit() + 1, HARD_CAP);
         List<XrefDto> xrefs = xrefService.getReferences(program, toAddr, fromAddr, refType, budget);
+        // Publish the REAL match count (or a flagged cap) instead of the collection budget,
+        // which suppressed the next link and made meta.total grow with the offset.
+        int total = xrefService.countReferences(program, toAddr, fromAddr, refType, HARD_CAP);
+        boolean truncated = total > HARD_CAP;
 
-        var result = Paginator.paginate(xrefs, pagination, "/xrefs")
+        var result = Paginator.paginateWithTotal(xrefs, total, pagination, Paginator.withFilters("/xrefs",
+                "to_addr", toAddr, "from_addr", fromAddr, "type", refType))
             .withItemLinks(xref -> Links.builder()
                 .link("from", "/memory/{}", xref.fromAddress())
                 .link("to", "/memory/{}", xref.toAddress())
                 .build());
 
         Response response = result.toResponse(ctx.ctx(), ctx.port())
+            .meta("truncated", truncated)
             .link("program", "/program");
 
-        if (toAddr != null) {
+        if (toAddr != null && !toAddr.isEmpty()) {
             response.link("function", "/functions/{}", toAddr);
         }
 

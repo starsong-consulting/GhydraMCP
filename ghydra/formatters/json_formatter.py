@@ -42,6 +42,10 @@ class JSONFormatter(BaseFormatter):
         """Format function info as JSON."""
         return self._format_json(data)
 
+    def format_function_variables(self, data: Dict[str, Any]) -> str:
+        """Format function variables as JSON."""
+        return self._format_json(data)
+
     def format_decompiled_code(self, data: Dict[str, Any]) -> str:
         """Format decompiled code as JSON."""
         return self._format_json(data)
@@ -120,6 +124,54 @@ class JSONFormatter(BaseFormatter):
 
     def format_dataflow(self, data: Dict[str, Any]) -> str:
         """Format dataflow as JSON."""
+        return self._format_json(data)
+
+    def format_pcode(self, data: Dict[str, Any]) -> str:
+        """Format P-code operations as JSON."""
+        return self._format_json(data)
+
+    def format_struct_suggestions(self, data: Dict[str, Any]) -> str:
+        """Format struct layout suggestions as JSON."""
+        return self._format_json(data)
+
+    def format_patch_result(self, data: Dict[str, Any]) -> str:
+        """Format a patch outcome as JSON."""
+        return self._format_json(data)
+
+    def format_snapshot(self, data: Dict[str, Any]) -> str:
+        """Format a decompilation snapshot as JSON."""
+        return self._format_json(data)
+
+    def format_decompile_diff(self, data: Dict[str, Any]) -> str:
+        """Format a decompilation diff as JSON."""
+        return self._format_json(data)
+
+    def format_job_status(self, data: Dict[str, Any]) -> str:
+        """Format a background job status as JSON."""
+        return self._format_json(data)
+
+    def format_search_results(self, data: Dict[str, Any]) -> str:
+        """Format search hits as JSON."""
+        return self._format_json(data)
+
+    def format_batch_result(self, data: Dict[str, Any]) -> str:
+        """Format a batch outcome as JSON."""
+        return self._format_json(data)
+
+    def format_programs_list(self, data: Dict[str, Any]) -> str:
+        """Format the program list as JSON."""
+        return self._format_json(data)
+
+    def format_undo_state(self, data: Dict[str, Any]) -> str:
+        """Format the undo/redo state as JSON."""
+        return self._format_json(data)
+
+    def format_undo_result(self, data: Dict[str, Any]) -> str:
+        """Format an undo/redo outcome as JSON."""
+        return self._format_json(data)
+
+    def format_doctor(self, data: Dict[str, Any]) -> str:
+        """Format the health report as JSON."""
         return self._format_json(data)
 
     def format_error(self, error: Exception) -> str:

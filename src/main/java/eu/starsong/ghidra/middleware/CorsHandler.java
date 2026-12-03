@@ -9,8 +9,10 @@ import org.jetbrains.annotations.NotNull;
  */
 public class CorsHandler implements Handler {
 
-    // Configurable so the API can be locked to a specific origin; defaults to the
-    // historical wildcard. Set -Dghidra.mcp.cors.origin=... or GHYDRA_CORS_ORIGIN.
+    // CORS is opt-in. This API is unauthenticated and binds all interfaces by default, so a
+    // wildcard origin let any web page the user visits read the whole analysis (and, once
+    // preflight works, issue destructive writes). Set -Dghidra.mcp.cors.origin=https://host
+    // or GHYDRA_CORS_ORIGIN to enable it for a specific origin.
     private static final String ALLOWED_ORIGIN = resolveAllowedOrigin();
 
     private static String resolveAllowedOrigin() {
@@ -18,11 +20,14 @@ public class CorsHandler implements Handler {
         if (origin == null || origin.isEmpty()) {
             origin = System.getenv("GHYDRA_CORS_ORIGIN");
         }
-        return (origin != null && !origin.isEmpty()) ? origin : "*";
+        return (origin != null && !origin.isEmpty()) ? origin : null;
     }
 
     @Override
     public void handle(@NotNull Context ctx) {
+        if (ALLOWED_ORIGIN == null) {
+            return;
+        }
         ctx.header("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
         ctx.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         ctx.header("Access-Control-Allow-Headers", "Content-Type, X-Request-ID, Authorization");

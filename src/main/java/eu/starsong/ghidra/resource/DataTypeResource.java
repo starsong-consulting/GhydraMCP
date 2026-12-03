@@ -47,7 +47,8 @@ public class DataTypeResource implements Resource {
 
         List<DataTypeSummaryDto> dataTypes = service.list(program, category, kind, name);
 
-        var result = Paginator.paginate(dataTypes, pagination, "/datatypes")
+        var result = Paginator.paginate(dataTypes, pagination,
+            Paginator.withFilters("/datatypes", "category", category, "kind", kind, "name", name))
             .withItemLinks(dt -> Links.builder()
                 .self("/datatypes?name={}", dt.name())
                 .build());

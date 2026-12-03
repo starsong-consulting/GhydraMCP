@@ -2,6 +2,7 @@ package eu.starsong.ghidra.service;
 
 import eu.starsong.ghidra.dto.StructDto;
 import eu.starsong.ghidra.dto.StructSummaryDto;
+import eu.starsong.ghidra.server.GhydraServer.ConflictException;
 import eu.starsong.ghidra.server.GhydraServer.NotFoundException;
 import eu.starsong.ghidra.util.GhidraSwing;
 import eu.starsong.ghidra.util.GhidraUtil;
@@ -169,9 +170,13 @@ public class StructService {
             if (struct == null) {
                 throw new NotFoundException("Struct not found: " + name, "STRUCT_NOT_FOUND");
             }
-            // 2-arg remove exists in both 11.x and 12.x (12.x deprecates it but keeps it);
-            // the 1-arg form is 12.x-only. Use the 2-arg form for cross-version compile.
-            program.getDataTypeManager().remove(struct, ghidra.util.task.TaskMonitor.DUMMY);
+            // Ghidra refuses to remove a type that is still referenced. Answering 204 for a
+            // struct that is still there would be a lie, so surface the refusal as 409.
+            if (!GhidraUtil.removeDataType(program.getDataTypeManager(), struct)) {
+                throw new ConflictException(
+                    "Struct could not be removed (it may still be referenced by the program): " + name,
+                    "STRUCT_IN_USE");
+            }
             return null;
         });
     }

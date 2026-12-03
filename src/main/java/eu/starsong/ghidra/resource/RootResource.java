@@ -56,7 +56,7 @@ public class RootResource implements Resource {
                 .link("structs", "/structs")
                 .link("memory", "/memory")
                 .link("xrefs", "/xrefs")
-                .link("analysis", "/analysis");
+                .link("analysis", "/analysis/status");
         }
 
         ctx.json(response.build());

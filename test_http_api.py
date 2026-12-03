@@ -11,14 +11,48 @@ import os
 import sys
 
 # Default Ghidra server port
-DEFAULT_PORT = 8192
+DEFAULT_PORT = int(os.getenv('GHYDRAMCP_TEST_PORT') or '8192')
 
-# Get host from environment variable or default to localhost
+# Every HTTP call must carry a timeout: without one a dead server hangs the
+# whole suite forever.
+REQUEST_TIMEOUT = 10
+
+# Get host from environment variable or default to 127.0.0.1.
+# "localhost" resolves to two addresses (::1 and 127.0.0.1), so every probe
+# pays the cost of a failed attempt on the first one.
 GHYDRAMCP_TEST_HOST = os.getenv('GHYDRAMCP_TEST_HOST')
 if GHYDRAMCP_TEST_HOST and GHYDRAMCP_TEST_HOST.strip():
     BASE_URL = f"http://{GHYDRAMCP_TEST_HOST}:{DEFAULT_PORT}"
 else:
-    BASE_URL = f"http://localhost:{DEFAULT_PORT}"
+    BASE_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
+
+
+class TimeoutSession(requests.Session):
+    """Session that applies a default timeout to every request."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        return super().request(method, url, **kwargs)
+
+
+SESSION = TimeoutSession()
+
+# Reachability of the plugin, probed once and cached: a dead server makes
+# every connect attempt take the full timeout, and the suite has two dozen
+# tests that would each pay it.
+_SERVER_REACHABLE = None
+
+
+def server_reachable():
+    """True when the plugin answers on /info. The answer is cached."""
+    global _SERVER_REACHABLE
+    if _SERVER_REACHABLE is None:
+        try:
+            response = SESSION.get(f"{BASE_URL}/info", timeout=2)
+            _SERVER_REACHABLE = response.status_code == 200
+        except requests.exceptions.RequestException:
+            _SERVER_REACHABLE = False
+    return _SERVER_REACHABLE
 
 # Command line arguments handling
 DISPLAY_RESPONSES = False
@@ -64,16 +98,12 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def setUp(self):
         """Setup before each test"""
         # Check if the server is running
-        try:
-            response = requests.get(f"{BASE_URL}/info", timeout=2)
-            if response.status_code != 200:
-                self.skipTest("Ghidra server not running or not responding")
-        except requests.exceptions.RequestException:
+        if not server_reachable():
             self.skipTest("Ghidra server not running or not accessible")
 
     def test_info_endpoint(self):
         """Test the /info endpoint"""
-        response = requests.get(f"{BASE_URL}/info")
+        response = SESSION.get(f"{BASE_URL}/info")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -90,7 +120,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_root_endpoint(self):
         """Test the / endpoint"""
-        response = requests.get(BASE_URL)
+        response = SESSION.get(BASE_URL)
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -106,7 +136,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_instances_endpoint(self):
         """Test the /instances endpoint"""
-        response = requests.get(f"{BASE_URL}/instances")
+        response = SESSION.get(f"{BASE_URL}/instances")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -117,7 +147,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_current_program_endpoint(self):
         """Test the /program endpoint"""
-        response = requests.get(f"{BASE_URL}/program")
+        response = SESSION.get(f"{BASE_URL}/program")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -150,7 +180,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_functions_endpoint(self):
         """Test the /functions endpoint"""
-        response = requests.get(f"{BASE_URL}/functions")
+        response = SESSION.get(f"{BASE_URL}/functions")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -190,7 +220,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_functions_with_pagination(self):
         """Test the /functions endpoint with pagination"""
-        response = requests.get(f"{BASE_URL}/functions?offset=0&limit=5")
+        response = SESSION.get(f"{BASE_URL}/functions?offset=0&limit=5")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -235,7 +265,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_functions_with_filtering(self):
         """Test the /functions endpoint with filtering"""
         # First get a function to use for filtering
-        response = requests.get(f"{BASE_URL}/functions?limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?limit=1")
         if response.status_code != 200:
             self.skipTest("No functions available to test filtering")
             
@@ -253,7 +283,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Unexpected result format, cannot test filtering")
         
         # Test filtering by name
-        response = requests.get(f"{BASE_URL}/functions?name={name}")
+        response = SESSION.get(f"{BASE_URL}/functions?name={name}")
         self.assertEqual(response.status_code, 200)
         
         data = response.json()
@@ -269,7 +299,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_classes_endpoint(self):
         """Test the /classes endpoint"""
-        response = requests.get(f"{BASE_URL}/classes?offset=0&limit=10")
+        response = SESSION.get(f"{BASE_URL}/classes?offset=0&limit=10")
         
         # This might return 400 if no program is loaded, which is fine
         if response.status_code == 400 or response.status_code == 404:
@@ -299,7 +329,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_segments_endpoint(self):
         """Test the /segments endpoint"""
-        response = requests.get(f"{BASE_URL}/segments?offset=0&limit=10")
+        response = SESSION.get(f"{BASE_URL}/segments?offset=0&limit=10")
         
         # This might return 400 or 404 if no program is loaded, which is fine
         if response.status_code == 400 or response.status_code == 404:
@@ -343,7 +373,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_variables_endpoint(self):
         """Test the /variables endpoint"""
-        response = requests.get(f"{BASE_URL}/variables")
+        response = SESSION.get(f"{BASE_URL}/variables")
         
         # This might return 400 or 404 if no program is loaded, which is fine
         if response.status_code == 400 or response.status_code == 404:
@@ -360,7 +390,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_function_by_address_endpoint(self):
         """Test the /functions/{address} endpoint"""
         # First get a function address from the functions endpoint
-        response = requests.get(f"{BASE_URL}/functions?offset=0&limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?offset=0&limit=1")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -386,7 +416,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Unexpected result format, cannot test function by address")
         
         # Now test the function by address endpoint
-        response = requests.get(f"{BASE_URL}/functions/{func_address}")
+        response = SESSION.get(f"{BASE_URL}/functions/{func_address}")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -412,7 +442,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_decompile_function_endpoint(self):
         """Test the /functions/{address}/decompile endpoint"""
         # First get a function address from the functions endpoint
-        response = requests.get(f"{BASE_URL}/functions?offset=0&limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?offset=0&limit=1")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -438,7 +468,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Unexpected result format, cannot test decompile function")
         
         # Now test the decompile function endpoint
-        response = requests.get(f"{BASE_URL}/functions/{func_address}/decompile")
+        response = SESSION.get(f"{BASE_URL}/functions/{func_address}/decompile")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -461,7 +491,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_disassemble_function_endpoint(self):
         """Test the /functions/{address}/disassembly endpoint"""
         # First get a function address from the functions endpoint
-        response = requests.get(f"{BASE_URL}/functions?offset=0&limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?offset=0&limit=1")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -487,7 +517,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Unexpected result format, cannot test disassemble function")
         
         # Now test the disassemble function endpoint
-        response = requests.get(f"{BASE_URL}/functions/{func_address}/disassembly")
+        response = SESSION.get(f"{BASE_URL}/functions/{func_address}/disassembly")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -516,7 +546,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_function_variables_endpoint(self):
         """Test the /functions/by-name/{name}/variables endpoint"""
         # First get a function name from the functions endpoint
-        response = requests.get(f"{BASE_URL}/functions?offset=0&limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?offset=0&limit=1")
         
         # This might return 404 or other error if no program is loaded, which is fine
         if response.status_code != 200:
@@ -540,7 +570,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Unexpected result format, cannot test function variables")
         
         # Now test the function variables endpoint (using HATEOAS path)
-        response = requests.get(f"{BASE_URL}/functions/by-name/{func_name}/variables")
+        response = SESSION.get(f"{BASE_URL}/functions/by-name/{func_name}/variables")
         self.assertEqual(response.status_code, 200)
         
         # Verify response is valid JSON
@@ -578,7 +608,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_function_fqn_roundtrip(self):
         """Rename moves into a created namespace; FQN resolves; bare leaf 404s; restore via '::'."""
         from urllib.parse import quote
-        resp = requests.get(f"{BASE_URL}/functions?is_external=false&limit=1")
+        resp = SESSION.get(f"{BASE_URL}/functions?is_external=false&limit=1")
         self.assertEqual(resp.status_code, 200)
         items = resp.json()["result"]
         if not items:
@@ -586,31 +616,31 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
         addr = items[0]["address"]
         orig_fqn = items[0]["name"]
         try:
-            r = requests.patch(f"{BASE_URL}/functions/{addr}", json={"name": "GhydraTestNS::probe"})
+            r = SESSION.patch(f"{BASE_URL}/functions/{addr}", json={"name": "GhydraTestNS::probe"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["result"]["name"], "GhydraTestNS::probe")
 
-            r = requests.get(f"{BASE_URL}/functions/by-name/{quote('GhydraTestNS::probe')}")
+            r = SESSION.get(f"{BASE_URL}/functions/by-name/{quote('GhydraTestNS::probe')}")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["result"]["address"], addr)
 
             # Strict: a bare leaf does not resolve a namespaced function.
-            r = requests.get(f"{BASE_URL}/functions/by-name/probe")
+            r = SESSION.get(f"{BASE_URL}/functions/by-name/probe")
             self.assertEqual(r.status_code, 404)
 
             # name_contains matches the FQN.
-            r = requests.get(f"{BASE_URL}/functions?name_contains=probe")
+            r = SESSION.get(f"{BASE_URL}/functions?name_contains=probe")
             self.assertIn("GhydraTestNS::probe", [f["name"] for f in r.json()["result"]])
 
             # FunctionDto no longer carries a separate namespace field.
             self.assertNotIn("namespace", r.json()["result"][0])
         finally:
             # Restore: "::<orig_fqn>" forces global root, recreating any original namespace.
-            requests.patch(f"{BASE_URL}/functions/{addr}", json={"name": "::" + orig_fqn})
+            SESSION.patch(f"{BASE_URL}/functions/{addr}", json={"name": "::" + orig_fqn})
 
     def test_symbol_dto_has_no_namespace_field(self):
         """SymbolDto folds the namespace into the FQN name; no separate field."""
-        resp = requests.get(f"{BASE_URL}/symbols?limit=5")
+        resp = SESSION.get(f"{BASE_URL}/symbols?limit=5")
         self.assertEqual(resp.status_code, 200)
         items = resp.json()["result"]
         if not items:
@@ -621,7 +651,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_data_dto_uses_label(self):
         """DataDto exposes the (now fully-qualified) name as 'label'."""
-        resp = requests.get(f"{BASE_URL}/data?limit=5")
+        resp = SESSION.get(f"{BASE_URL}/data?limit=5")
         self.assertEqual(resp.status_code, 200)
         items = resp.json()["result"]
         if not items:
@@ -631,11 +661,11 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_local_variable_rejects_namespace(self):
         """Local variables are not namespaced; '::' in a rename is a 400."""
         from urllib.parse import quote
-        resp = requests.get(f"{BASE_URL}/functions?limit=50")
+        resp = SESSION.get(f"{BASE_URL}/functions?limit=50")
         self.assertEqual(resp.status_code, 200)
         target = None
         for fn in resp.json()["result"]:
-            vresp = requests.get(f"{BASE_URL}/functions/{fn['address']}/variables")
+            vresp = SESSION.get(f"{BASE_URL}/functions/{fn['address']}/variables")
             if vresp.status_code != 200:
                 continue
             for v in vresp.json().get("result", {}).get("variables", []):
@@ -647,32 +677,32 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
         if not target:
             self.skipTest("No local variable found to test")
         addr, var = target
-        r = requests.patch(
+        r = SESSION.patch(
             f"{BASE_URL}/functions/{addr}/variables/{quote(var)}",
             json={"name": "bad::name"})
         self.assertEqual(r.status_code, 400, r.text)
 
     def test_xrefs_expose_function_fields(self):
         """Xrefs carry from/to function names (now fully-qualified when namespaced)."""
-        fresp = requests.get(f"{BASE_URL}/functions?limit=1")
+        fresp = SESSION.get(f"{BASE_URL}/functions?limit=1")
         items = fresp.json()["result"]
         if not items:
             self.skipTest("No functions in program")
         addr = items[0]["address"]
-        r = requests.get(f"{BASE_URL}/xrefs?to_addr={addr}")
+        r = SESSION.get(f"{BASE_URL}/xrefs?to_addr={addr}")
         self.assertEqual(r.status_code, 200, r.text)
         for x in r.json().get("result", []):
             self.assertIsInstance(x, dict)
 
     def test_error_handling(self):
         """Test error handling for non-existent endpoints"""
-        response = requests.get(f"{BASE_URL}/nonexistent_endpoint")
+        response = SESSION.get(f"{BASE_URL}/nonexistent_endpoint")
         # This should return 404, but some servers might return other codes
         self.assertNotEqual(response.status_code, 200)
 
     def test_get_current_address(self):
         """Test the /address endpoint"""
-        response = requests.get(f"{BASE_URL}/address")
+        response = SESSION.get(f"{BASE_URL}/address")
         self.assertEqual(response.status_code, 200)
         
         data = response.json()
@@ -700,7 +730,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
 
     def test_get_current_function(self):
         """Test the /function endpoint"""
-        response = requests.get(f"{BASE_URL}/function")
+        response = SESSION.get(f"{BASE_URL}/function")
         self.assertEqual(response.status_code, 200)
         
         data = response.json()
@@ -731,7 +761,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
     def test_callgraph_endpoint(self):
         """Test the /analysis/callgraph endpoint with both name and address parameters"""
         # First get a function to test with
-        response = requests.get(f"{BASE_URL}/functions?limit=1")
+        response = SESSION.get(f"{BASE_URL}/functions?limit=1")
         
         # This might return 404 if no program is loaded, which is fine
         if response.status_code == 404:
@@ -761,7 +791,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.skipTest("Missing name or address for callgraph test")
         
         # Test with the address parameter
-        response = requests.get(f"{BASE_URL}/analysis/callgraph?address={func_address}&max_depth=2")
+        response = SESSION.get(f"{BASE_URL}/analysis/callgraph?address={func_address}&max_depth=2")
         self.assertEqual(response.status_code, 200)
         
         data = response.json()
@@ -773,7 +803,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
         self.assertIn("callers", result, "Callgraph missing 'callers' field")
         
         # Test with the name parameter
-        response = requests.get(f"{BASE_URL}/analysis/callgraph?name={func_name}&max_depth=2")
+        response = SESSION.get(f"{BASE_URL}/analysis/callgraph?name={func_name}&max_depth=2")
         self.assertEqual(response.status_code, 200)
         
         data = response.json()
@@ -784,10 +814,34 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
         self.assertIn("callees", result, "Callgraph missing 'callees' field")
         self.assertIn("callers", result, "Callgraph missing 'callers' field")
 
+    def _restore_data_item(self, address, original_name, original_type):
+        """Restore a mutated data item. Returns a list of restore errors."""
+        errors = []
+
+        if original_name and original_name != "unnamed":
+            try:
+                resp = SESSION.patch(f"{BASE_URL}/data/{address}",
+                                     json={"name": original_name})
+                if resp.status_code != 200:
+                    errors.append(f"rename restore returned {resp.status_code}: {resp.text}")
+            except Exception as e:
+                errors.append(f"rename restore failed: {e}")
+
+        if original_type and original_type != "undefined":
+            try:
+                resp = SESSION.patch(f"{BASE_URL}/data/{address}/type",
+                                     json={"type": original_type})
+                if resp.status_code != 200:
+                    errors.append(f"type restore returned {resp.status_code}: {resp.text}")
+            except Exception as e:
+                errors.append(f"type restore failed: {e}")
+
+        return errors
+
     def test_data_operations(self):
         """Test data update operations including renaming and type changes"""
         # First find a suitable data item to test with
-        response = requests.get(f"{BASE_URL}/data?limit=1")
+        response = SESSION.get(f"{BASE_URL}/data?limit=1")
         if response.status_code != 200:
             self.skipTest("No data items available to test operations")
             
@@ -802,10 +856,11 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
         original_name = result[0].get("label", "unnamed")
         original_type = result[0].get("dataType", "undefined")
         
+        restore_errors = []
         try:
             # Test 1: Rename Only
             test_name = "TEST_DATA_RENAME"
-            response = requests.patch(f"{BASE_URL}/data/{address}", json={"name": test_name})
+            response = SESSION.patch(f"{BASE_URL}/data/{address}", json={"name": test_name})
             self.assertEqual(response.status_code, 200)
 
             data = response.json()
@@ -814,7 +869,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.assertEqual(data["result"]["address"], address)
             
             # Test 2: Type Change Only
-            response = requests.patch(f"{BASE_URL}/data/{address}/type", json={"type": "int"})
+            response = SESSION.patch(f"{BASE_URL}/data/{address}/type", json={"type": "int"})
             self.assertEqual(response.status_code, 200)
 
             data = response.json()
@@ -823,7 +878,7 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.assertEqual(data["result"]["address"], address)
             
             # Test 3: Both Name and Type Change
-            response = requests.patch(f"{BASE_URL}/data/{address}",
+            response = SESSION.patch(f"{BASE_URL}/data/{address}",
                                       json={"name": "TEST_DATA_BOTH", "type": "byte"})
             self.assertEqual(response.status_code, 200)
 
@@ -832,17 +887,22 @@ class GhydraMCPHttpApiTests(unittest.TestCase):
             self.assertEqual(data["result"]["name"], "TEST_DATA_BOTH")
             self.assertEqual(data["result"]["dataType"], "byte")
             self.assertEqual(data["result"]["address"], address)
-            
-            # Restore original values
-            if original_type != "undefined" and original_name != "unnamed":
-                requests.patch(f"{BASE_URL}/data/{address}",
-                               json={"name": original_name, "type": original_type})
-        except Exception as e:
-            self.fail(f"Data operations test failed: {str(e)}")
+        finally:
+            # Restore the original name and type even when an assertion failed,
+            # so a broken run never leaves the user's program renamed/retyped.
+            restore_errors = self._restore_data_item(address, original_name, original_type)
+            for err in restore_errors:
+                print(f"RESTORE FAILED for {address}: {err}", file=sys.stderr)
 
-def test_all_read_endpoints():
-    """Function to exercise all read endpoints and display their responses.
-    This is called separately from the unittest framework when requested."""
+        if restore_errors:
+            self.fail("Failed to restore data item: " + "; ".join(restore_errors))
+
+def _print_all_read_endpoints():
+    """Exercise every read endpoint and print the responses.
+
+    Deliberately NOT named test_*: it only prints, so pytest must not collect it as a test
+    that can never fail. Invoke it with `python test_http_api.py --test-api`.
+    """
     
     print("\n--- TESTING ALL READ ENDPOINTS ---\n")
     print(f"Base URL: {BASE_URL}")
@@ -873,7 +933,7 @@ def test_all_read_endpoints():
     def test_endpoint(endpoint):
         print(f"\n=== Testing endpoint: {endpoint} ===")
         try:
-            response = requests.get(f"{BASE_URL}{endpoint}", timeout=10)
+            response = SESSION.get(f"{BASE_URL}{endpoint}", timeout=10)
             print(f"Status: {response.status_code}")
             if response.status_code == 200:
                 data = response.json()
@@ -910,9 +970,9 @@ def test_all_read_endpoints():
     print("\n--- END OF API TEST ---\n")
 
 if __name__ == "__main__":
-    # If --test-api flag is provided, run the test_all_read_endpoints function
+    # If --test-api flag is provided, run the endpoint printer
     if len(sys.argv) > 1 and sys.argv[1] == "--test-api":
-        test_all_read_endpoints()
+        _print_all_read_endpoints()
         sys.exit(0)
     
     # Otherwise run the unittest suite

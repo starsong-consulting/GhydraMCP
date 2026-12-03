@@ -91,9 +91,17 @@ public class GhidraContext {
 
     /**
      * Parse the request body as JSON into the specified class.
+     *
+     * <p>Gson returns null for an empty document, so a POST/PATCH with no body used to
+     * dereference null in the resource and answer 500 INTERNAL_ERROR. An empty body is a
+     * client error: IllegalArgumentException is mapped to 400.
      */
     public <T> T bodyAsClass(Class<T> clazz) {
-        return ctx.bodyAsClass(clazz);
+        T value = ctx.bodyAsClass(clazz);
+        if (value == null) {
+            throw new IllegalArgumentException("Request body is required and must be a JSON object");
+        }
+        return value;
     }
 
     /**

@@ -37,9 +37,11 @@ def read_memory(ctx, address, length, format, segment):
 
     try:
         # GET /memory is the block list; reads go to /memory/{address}.
+        # The plugin resolves an overlay/address space only from the "<space>::<offset>"
+        # form, so a single colon made every --segment read fail with 400.
         addr = validate_address(address)
-        if segment and ':' not in addr:
-            addr = f'{segment}:{addr}'
+        if segment and "::" not in addr:
+            addr = f'{segment}::{addr}'
         params = {
             'length': length,
             'format': format

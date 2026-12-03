@@ -36,6 +36,20 @@ class BaseFormatter(ABC):
         pass
 
     @abstractmethod
+    def format_function_variables(self, data: Dict[str, Any]) -> str:
+        """Format the function-variables response.
+
+        The endpoint answers {function: {name, address}, variables: [{name, type, ...}]}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
     def format_decompiled_code(self, data: Dict[str, Any]) -> str:
         """Format decompiled code response.
 
@@ -158,6 +172,170 @@ class BaseFormatter(ABC):
     @abstractmethod
     def format_simple_result(self, data: Dict[str, Any]) -> str:
         """Format simple success/info response.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_pcode(self, data: Dict[str, Any]) -> str:
+        """Format the P-code operations of a function.
+
+        The endpoint answers {function: {...}, operations: [...], count}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_struct_suggestions(self, data: Dict[str, Any]) -> str:
+        """Format the candidate struct layouts of a function.
+
+        The endpoint answers {function: {...}, suggestions: [...]}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_patch_result(self, data: Dict[str, Any]) -> str:
+        """Format the outcome of an assembly patch.
+
+        The endpoint answers {address, assembly, beforeHex, afterHex, length, applied}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_snapshot(self, data: Dict[str, Any]) -> str:
+        """Format a decompilation snapshot.
+
+        The endpoint answers {functionName, functionAddress, timestamp, lines}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_decompile_diff(self, data: Dict[str, Any]) -> str:
+        """Format the diff between a snapshot and the current decompilation.
+
+        The endpoint answers {added, removed, changed, lines: [...], previousTimestamp}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_job_status(self, data: Dict[str, Any]) -> str:
+        """Format the status of a background decompilation job.
+
+        The endpoint answers {jobId, status, result?, error?}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_search_results(self, data: Dict[str, Any]) -> str:
+        """Format the hits of a unified search.
+
+        The endpoint answers {query, kinds, count, counts, hits: [...]}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_batch_result(self, data: Dict[str, Any]) -> str:
+        """Format the outcome of a batch of analysis edits.
+
+        The endpoint answers {applied, failed, rolledBack, results: [...]}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_programs_list(self, data: Dict[str, Any]) -> str:
+        """Format the list of programs of the project.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_undo_state(self, data: Dict[str, Any]) -> str:
+        """Format the undo/redo state of the current program.
+
+        The endpoint answers {canUndo, canRedo, undoName, redoName, undoStack, redoStack}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_undo_result(self, data: Dict[str, Any]) -> str:
+        """Format the outcome of an undo or redo.
+
+        The endpoint answers {undone|redone: [...], canUndo, canRedo}.
+
+        Args:
+            data: API response data
+
+        Returns:
+            Formatted string output
+        """
+        pass
+
+    @abstractmethod
+    def format_doctor(self, data: Dict[str, Any]) -> str:
+        """Format the health report of the probed Ghidra instance(s).
 
         Args:
             data: API response data

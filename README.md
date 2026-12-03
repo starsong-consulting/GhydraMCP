@@ -206,7 +206,12 @@ Tools are grouped into namespaces:
 **Function Analysis** (`functions_*`):
 - `functions_list`: List all functions (params: offset, limit, port [optional])
 - `functions_get`: Get function details (params: name or address, port [optional]); `name` is the fully-qualified name (e.g. `MyClass::method`), a bare name resolves in the global namespace only
-- `functions_decompile`: Get decompiled C code (params: name or address, syntax_tree, style, timeout, port [optional]); incomplete results return retry metadata and suggested timeout
+- `functions_decompile`: Get decompiled C code (params: name or address, timeout, style, syntax_tree, with_addresses, port [optional]); `style` selects the decompiler simplification style, `syntax_tree` adds the token tree, `with_addresses` adds a decompiler-line → address map; incomplete results return retry metadata and suggested timeout. `start_line`/`end_line`/`max_lines` are not server parameters: the CLI/bridge slice the response client-side
+- `functions_pcode`: SSA P-code of a function (params: name or address, timeout, port [optional])
+- `functions_struct_suggestions`: candidate struct layouts from the function's pointer accesses
+- `functions_patch`: assemble replacement instructions at an address (params: address, assembly, dry_run)
+- `functions_decompile_snapshot` / `functions_decompile_diff`: store a decompilation and diff a fresh one against it
+- `functions_decompile_job` / `functions_decompile_job_status` / `functions_decompile_job_cancel`: background decompilation with polling and cancellation
 - `functions_disassemble`: Get disassembled instructions (params: name or address, port [optional])
 - `functions_create`: Create function at address (params: address, port [optional])
 - `functions_rename`: Rename a function (params: old_name or address, new_name, port [optional]); a `new_name` containing `::` moves the function into that namespace (created if absent), a leading `::` moves it to the global namespace
@@ -251,11 +256,16 @@ Tools are grouped into namespaces:
 - `project_open_file`: Open project file in CodeBrowser (params: path, port [optional])
 - `projects_list`: List projects (params: port [optional])
 - `projects_get`: Get project details by name (params: name, port [optional])
-- `programs_list`: List programs (params: project [optional], offset, limit, port [optional])
-- `programs_get`: Get program by ID or `current` (params: program_id [optional], port [optional])
-- `programs_delete`: Delete/close program by ID or `current` (params: program_id [optional], port [optional])
+- `programs_list`: List programs (params: project, name_contains, offset, limit, port [optional])
+- `programs_get`: Get program by id — `current`, a `programId` (`project:/path/file.bin`), a project path or a unique file name (params: program_id, port [optional])
+- `programs_delete`: Close an open program by the same id (params: program_id, force, port [optional]); answers 409 when it has unsaved changes and `force` is not set
 
-> `programs_delete` and program import routes are currently exposed but may return `NOT_IMPLEMENTED` depending on plugin-side support.
+> Program import routes are currently exposed but may return `NOT_IMPLEMENTED` depending on plugin-side support.
+
+**Search, batch and undo**:
+- `search`: one query across functions, symbols, strings, comments and bytes (params: q, kinds, limit)
+- `batch`: apply many edits in ONE transaction (params: operations, stop_on_error)
+- `program_undo_state` / `program_undo` / `program_redo`: inspect and walk the analysis undo stack
 
 **Datatype Management** (`datatypes_*`):
 - `datatypes_list`: List data types (params: offset, limit, category [optional], kind [optional], port [optional])

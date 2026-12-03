@@ -69,7 +69,8 @@ public class ScriptService {
     /**
      * Write ad-hoc GhidraScript source into the user script directory, run it, then delete the
      * temp source. The source must declare {@code public class &lt;Name&gt; extends GhidraScript};
-     * the file is named to match so the provider can compile it.
+     * the file is named to match so the provider can compile it. An existing script of that name
+     * is never overwritten: the request is rejected instead.
      */
     public RunResult runSource(PluginTool tool, Program program, String source, String[] args) {
         Matcher m = CLASS_NAME.matcher(source);
@@ -80,6 +81,18 @@ public class ScriptService {
         String className = m.group(1);
         File dir = GhidraScriptUtil.getUserScriptDirectory().getFile(false);
         File scriptFile = new File(dir, className + ".java");
+        File classFile = new File(dir, className + ".class");
+        // Never overwrite (and then delete) a script the user already keeps in this folder:
+        // the finally block removes the file, which would destroy the user's own source.
+        if (scriptFile.exists()) {
+            throw new IllegalArgumentException(
+                "A script named " + className + ".java already exists in the user script directory; "
+                    + "declare a different class name or run the existing script by name");
+        }
+        // The Java provider compiles through the OSGi bundle host, which may or may not leave
+        // a class file beside the source. Remember whether one was already there so the
+        // cleanup below can never remove a class file the user owns.
+        boolean classExisted = classFile.exists();
         try {
             Files.writeString(scriptFile.toPath(), source);
             return run(tool, program, new ResourceFile(scriptFile), args);
@@ -89,6 +102,10 @@ public class ScriptService {
             throw new RuntimeException("Failed to run ad-hoc script: " + e.getMessage(), e);
         } finally {
             scriptFile.delete();
+            if (!classExisted) {
+                // Only ever remove a class file this run created.
+                classFile.delete();
+            }
         }
     }
 

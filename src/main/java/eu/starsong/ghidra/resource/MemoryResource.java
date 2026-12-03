@@ -38,17 +38,27 @@ public class MemoryResource implements Resource {
         app.get("/memory/{address}", ctx -> readMemory(contextFactory.apply(ctx)));
     }
 
+    /** Upper bound for counting instructions at an address; beyond it the total is capped. */
+    private static final int HARD_CAP = 100_000;
+
     private void disassembly(GhidraContext ctx) {
         var program = ctx.requireProgram();
         String address = ctx.pathParam("address");
         var pagination = ctx.pagination();
         // long sum then clamp: offset has no upper bound, so int addition could overflow
-        // negative and turn into an unbounded instruction dump downstream.
-        int count = (int) Math.min((long) pagination.offset() + pagination.limit(), 100_000L);
+        // negative and turn into an unbounded instruction dump downstream. One extra item
+        // is requested so a next link exists whenever more instructions follow.
+        int budget = (int) Math.min((long) pagination.offset() + pagination.limit() + 1, HARD_CAP);
         List<eu.starsong.ghidra.dto.DisassemblyInstructionDto> instructions =
-            memoryService.disassembleAt(program, address, count);
-        var result = Paginator.paginate(instructions, pagination, "/memory/" + address + "/disassembly");
+            memoryService.disassembleAt(program, address, budget);
+        // Publish the REAL total (or a flagged cap), not the collected budget: the budget
+        // made meta.total grow with the requested offset and suppressed the next link.
+        int total = memoryService.countInstructionsAt(program, address, HARD_CAP);
+        boolean truncated = total > HARD_CAP;
+        var result = Paginator.paginateWithTotal(instructions, total, pagination,
+            "/memory/" + address + "/disassembly");
         ctx.json(result.toResponse(ctx.ctx(), ctx.port())
+            .meta("truncated", truncated)
             .link("memory", "/memory/{}", address)
             .build());
     }

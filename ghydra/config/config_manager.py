@@ -1,10 +1,8 @@
 """Configuration file management for GhydraMCP CLI."""
 
 import json
-import os
 import sys
 from pathlib import Path
-from typing import Optional
 
 from .defaults import GhidraConfig
 from ..client.exceptions import GhidraConfigError
@@ -47,7 +45,8 @@ class ConfigManager:
             # Validate and filter known keys only
             valid_keys = {
                 'default_host', 'default_port', 'timeout',
-                'use_colors', 'page_output', 'max_pagination'
+                'use_colors', 'page_output', 'max_pagination',
+                'auth_token'
             }
             filtered_data = {k: v for k, v in data.items() if k in valid_keys}
 

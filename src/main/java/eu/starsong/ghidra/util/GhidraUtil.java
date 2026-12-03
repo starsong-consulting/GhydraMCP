@@ -25,6 +25,8 @@ import ghidra.program.model.symbol.SymbolType;
 import ghidra.util.Msg;
 import ghidra.util.task.TaskMonitor;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +38,10 @@ import java.util.regex.Pattern;
 public class GhidraUtil {
 
     static final Pattern ARRAY_TYPE_PATTERN = Pattern.compile("^(.*)\\[(\\d+)\\]$");
+
+    /** Cached DataTypeManager.remove(...) overload for the running Ghidra version. */
+    private static volatile Method REMOVE_METHOD;
+    private static final Object REMOVE_METHOD_LOCK = new Object();
 
     /**
      * Find a function by bare-or-fully-qualified name. A bare name (no "::")
@@ -442,6 +448,65 @@ public class GhidraUtil {
         } catch (Exception e) {
             Msg.error(GhidraUtil.class, "Error setting function signature: " + e.getMessage(), e);
             return false;
+        }
+    }
+
+    /**
+     * Remove a data type from a manager across Ghidra versions.
+     *
+     * <p>Ghidra 12.2 dropped {@code DataTypeManager.remove(DataType, TaskMonitor)} and
+     * replaced it with {@code remove(DataType)} plus a bulk
+     * {@code remove(List<DataType>, TaskMonitor)}; 11.x and 12.1.x only expose the
+     * two-argument form. This source tree has to compile against every supported
+     * version, so the overload is resolved reflectively once and cached.
+     *
+     * @return true when the manager reports the data type as removed; false when it
+     *         refused (for example because the type is still referenced).
+     */
+    public static boolean removeDataType(DataTypeManager dtm, DataType dataType) throws Exception {
+        if (dtm == null || dataType == null) {
+            throw new IllegalArgumentException("Data type manager and data type are required");
+        }
+        Method remove = resolveRemoveMethod();
+        try {
+            Object result = remove.getParameterCount() == 1
+                ? remove.invoke(dtm, dataType)
+                : remove.invoke(dtm, dataType, TaskMonitor.DUMMY);
+            if (remove.getReturnType() == void.class) {
+                return true;
+            }
+            return Boolean.TRUE.equals(result);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            throw new RuntimeException("Failed to remove data type: " + dataType.getName(), cause);
+        }
+    }
+
+    private static Method resolveRemoveMethod() {
+        Method cached = REMOVE_METHOD;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (REMOVE_METHOD_LOCK) {
+            if (REMOVE_METHOD == null) {
+                try {
+                    // Ghidra 12.2 and newer.
+                    REMOVE_METHOD = DataTypeManager.class.getMethod("remove", DataType.class);
+                } catch (NoSuchMethodException e) {
+                    try {
+                        // Ghidra 11.x and 12.1.x.
+                        REMOVE_METHOD = DataTypeManager.class.getMethod(
+                            "remove", DataType.class, TaskMonitor.class);
+                    } catch (NoSuchMethodException e2) {
+                        throw new IllegalStateException(
+                            "DataTypeManager exposes no supported remove(...) method", e2);
+                    }
+                }
+            }
+            return REMOVE_METHOD;
         }
     }
 }

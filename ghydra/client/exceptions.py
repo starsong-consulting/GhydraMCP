@@ -29,3 +29,12 @@ class GhidraAPIError(GhidraError):
 class GhidraConfigError(GhidraError):
     """Exception raised for configuration errors."""
     pass
+
+
+class GhidraValidationError(GhidraError):
+    """Exception raised when user input fails validation.
+
+    CLI commands catch GhidraError to print a one-line error and exit 1, so validation
+    failures must be a GhidraError: a bare ValueError escaped as a Python traceback.
+    """
+    pass

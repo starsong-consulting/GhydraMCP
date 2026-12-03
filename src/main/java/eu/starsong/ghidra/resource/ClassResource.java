@@ -34,9 +34,16 @@ public class ClassResource implements Resource {
         var pagination = ctx.pagination();
         List<ClassDto> classes = service.listClasses(program);
 
-        var result = Paginator.paginate(classes, pagination, "/classes")
+        // Optional exact-name filter, so the per-item self link below resolves to a real
+        // collection instead of the (unregistered) /classes/{name} route.
+        String nameQuery = ctx.queryParam("name");
+        if (nameQuery != null && !nameQuery.isEmpty()) {
+            classes = classes.stream().filter(c -> nameQuery.equals(c.name())).toList();
+        }
+
+        var result = Paginator.paginate(classes, pagination, Paginator.withFilters("/classes", "name", nameQuery))
             .withItemLinks(c -> Links.builder()
-                .self("/classes/{}", c.name())
+                .self("/classes?name={}", c.name())
                 .build());
 
         ctx.json(result.toResponse(ctx.ctx(), ctx.port())

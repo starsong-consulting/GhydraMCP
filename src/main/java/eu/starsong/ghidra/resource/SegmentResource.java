@@ -49,7 +49,8 @@ public class SegmentResource implements Resource {
                 .toList();
         }
 
-        var result = Paginator.paginate(segments, pagination, "/segments")
+        var result = Paginator.paginate(segments, pagination,
+            Paginator.withFilters("/segments", "name", nameFilter))
             .withItemLinks(seg -> Links.builder()
                 .self("/segments/{}", seg.name())
                 .link("memory", "/memory/{}", seg.start())

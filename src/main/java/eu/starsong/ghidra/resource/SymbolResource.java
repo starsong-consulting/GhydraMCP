@@ -58,7 +58,13 @@ public class SymbolResource implements Resource {
 
         List<SymbolDto> symbols = symbolService.list(program, filter);
 
-        var result = Paginator.paginate(symbols, pagination, "/symbols")
+        var result = Paginator.paginate(symbols, pagination, Paginator.withFilters("/symbols",
+                "name", ctx.queryParam("name"),
+                "name_contains", ctx.queryParam("name_contains"),
+                "name_matches_regex", ctx.queryParam("name_matches_regex"),
+                "type", ctx.queryParam("type"),
+                "is_external", ctx.queryParam("is_external"),
+                "is_global", ctx.queryParam("is_global")))
             .withItemLinks(sym -> Links.builder()
                 .self("/symbols/{}", sym.address())
                 .build());

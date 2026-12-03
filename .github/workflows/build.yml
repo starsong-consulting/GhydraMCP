@@ -22,10 +22,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Set up JDK 21
+      - name: Set up JDK for Ghidra ${{ matrix.ghidra-series }}.x
         uses: actions/setup-java@v5
         with:
-          java-version: '21'
+          # Ghidra 12.2 ships class files at version 69 (Java 25) and declares
+          # application.java.min=25, so javac 21 cannot even read its jars. The 11.x leg
+          # stays on 21.
+          java-version: ${{ matrix.ghidra-series == '11' && '21' || '25' }}
           distribution: 'temurin'
           cache: maven
 

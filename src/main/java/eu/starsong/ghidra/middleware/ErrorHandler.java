@@ -24,6 +24,10 @@ public class ErrorHandler implements ExceptionHandler<Exception> {
         Msg.error(this, "Unhandled exception in " + ctx.path(), e);
 
         ctx.status(HttpStatus.INTERNAL_SERVER_ERROR);
-        ctx.json(Response.error(ctx, port, "INTERNAL_ERROR", "Internal server error: " + e.getMessage()).build());
+        // The raw exception message can name internal classes, fields and filesystem paths
+        // (a helpful-NPE message even quotes the failing field). Keep the detail in the
+        // Ghidra log and answer with a generic message; the response meta carries the
+        // request id for correlation.
+        ctx.json(Response.error(ctx, port, "INTERNAL_ERROR", "Internal server error").build());
     }
 }

@@ -2,34 +2,47 @@
 
 import re
 
+from ..client.exceptions import GhidraValidationError
+
 
 def validate_address(addr: str) -> str:
     """Validate and normalize hex address.
 
-    Accepts formats: 0x401000, 401000, 401000h
+    Accepts formats: 0x401000, 401000, 401000h, and an optional address-space prefix
+    ("runtime::0x1000") which the plugin resolves to that space or overlay.
 
     Args:
         addr: Address string to validate
 
     Returns:
-        Normalized address string (bare hex, no prefix/suffix)
+        Normalized address string (bare hex, no prefix/suffix; a "<space>::" prefix is
+        preserved)
 
     Raises:
-        ValueError: If address format is invalid
+        GhidraValidationError: If address format is invalid
     """
     if not addr:
-        raise ValueError("Address cannot be empty")
+        raise GhidraValidationError("Address cannot be empty")
 
-    normalized = addr.strip().lower()
+    raw = addr.strip()
+    space_prefix = ""
+    if "::" in raw:
+        space, raw = raw.split("::", 1)
+        space = space.strip()
+        if not space:
+            raise GhidraValidationError(f"Invalid address space in address: {addr}")
+        space_prefix = f"{space}::"
+
+    normalized = raw.strip().lower()
     if normalized.startswith("0x"):
         normalized = normalized[2:]
     elif normalized.endswith("h"):
         normalized = normalized[:-1]
 
     if not re.match(r'^[0-9a-f]+$', normalized):
-        raise ValueError(f"Invalid hex address format: {addr}")
+        raise GhidraValidationError(f"Invalid hex address format: {addr}")
 
-    return normalized
+    return space_prefix + normalized
 
 
 def normalize_hex_address(addr: str) -> str:
@@ -55,13 +68,13 @@ def validate_port(port: int) -> int:
         Validated port number
 
     Raises:
-        ValueError: If port is out of valid range
+        GhidraValidationError: If port is out of valid range
     """
     if not isinstance(port, int):
-        raise ValueError(f"Port must be an integer, got {type(port)}")
+        raise GhidraValidationError(f"Port must be an integer, got {type(port)}")
 
     if port < 1 or port > 65535:
-        raise ValueError(f"Port must be between 1 and 65535, got {port}")
+        raise GhidraValidationError(f"Port must be between 1 and 65535, got {port}")
 
     return port
 
@@ -76,20 +89,20 @@ def validate_hex_bytes(data: str) -> str:
         Validated hex string
 
     Raises:
-        ValueError: If hex format is invalid
+        GhidraValidationError: If hex format is invalid
     """
     if not data:
-        raise ValueError("Hex data cannot be empty")
+        raise GhidraValidationError("Hex data cannot be empty")
 
     # Remove spaces and 0x prefixes
     normalized = data.replace(" ", "").replace("0x", "").lower()
 
     # Validate hex format
     if not re.match(r'^[0-9a-f]+$', normalized):
-        raise ValueError(f"Invalid hex data format: {data}")
+        raise GhidraValidationError(f"Invalid hex data format: {data}")
 
     # Ensure even number of characters (full bytes)
     if len(normalized) % 2 != 0:
-        raise ValueError(f"Hex data must have even number of characters: {data}")
+        raise GhidraValidationError(f"Hex data must have even number of characters: {data}")
 
     return normalized

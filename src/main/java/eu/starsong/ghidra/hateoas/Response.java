@@ -145,18 +145,30 @@ public class Response {
         meta.put("limit", limit);
         meta.put("total", total);
 
-        self(basePath + "?offset=" + offset + "&limit=" + limit);
+        self(withPageParams(basePath, offset, limit));
 
         if (offset + pageCount < total) {
-            link("next", basePath + "?offset=" + (offset + limit) + "&limit=" + limit);
+            link("next", withPageParams(basePath, offset + limit, limit));
         }
 
         if (offset > 0) {
             int prevOffset = Math.max(0, offset - limit);
-            link("prev", basePath + "?offset=" + prevOffset + "&limit=" + limit);
+            link("prev", withPageParams(basePath, prevOffset, limit));
         }
 
         return this;
+    }
+
+    /**
+     * Append offset/limit to a base path that may already carry a query string. A literal
+     * "?" turned "/project/files?folder=/&recursive=true" into
+     * "...&recursive=true?offset=100&limit=100", so offset was never parsed (every "next"
+     * link re-served page 1) and recursive became the literal "true?offset=100" (parsed as
+     * false, silently switching recursive listing off).
+     */
+    private static String withPageParams(String basePath, int offset, int limit) {
+        String separator = basePath.indexOf('?') >= 0 ? "&" : "?";
+        return basePath + separator + "offset=" + offset + "&limit=" + limit;
     }
 
     // -------------------------------------------------------------------------

@@ -73,14 +73,26 @@ public class TransactionHelper {
         }
 
         if (exception.get() != null) {
-            // Keep user-input failures (bad type name, invalid body, ...) classified as 400
-            // instead of burying them in a checked TransactionException -> 500.
-            if (exception.get() instanceof IllegalArgumentException iae) {
-                throw iae;
+            Exception failure = exception.get();
+            if (isClientFacing(failure)) {
+                throw (RuntimeException) failure;
             }
-            throw new TransactionException("Operation failed", exception.get());
+            throw new TransactionException("Operation failed", failure);
         }
         return result.get();
+    }
+
+    /**
+     * True when a failure raised inside a transaction must keep its own type so the
+     * dedicated Javalin mappers still classify it.
+     *
+     * <p>Runtime exceptions carry the HTTP contract: NotFoundException -> 404,
+     * IllegalArgumentException/BadRequestException -> 400, ConflictException -> 409.
+     * Only IllegalArgumentException used to survive, so a missing struct or field inside
+     * a transaction was reported as a 500 "Operation failed" instead of 404.
+     */
+    static boolean isClientFacing(Exception failure) {
+        return failure instanceof RuntimeException;
     }
 
     public static class TransactionException extends Exception {

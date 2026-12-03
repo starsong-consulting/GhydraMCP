@@ -42,23 +42,23 @@ public class InstanceResource implements Resource {
             .build());
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
     private void unregisterInstance(GhidraContext ctx) {
         PortRequest req = ctx.bodyAsClass(PortRequest.class);
         if (req.port == null || req.port <= 0) {
             throw new IllegalArgumentException("Invalid or missing port number");
         }
-        Map instances = (Map) ctx.activeInstances();
+        Map<Integer, ?> instances = ctx.activeInstances();
         if (!instances.containsKey(req.port)) {
             throw new eu.starsong.ghidra.server.GhydraServer.NotFoundException(
                 "No instance found on port " + req.port, "RESOURCE_NOT_FOUND");
         }
-        instances.remove(req.port);
-        ctx.json(Response.ok(ctx.ctx(), ctx.port(),
-                Map.of("message", "Instance unregistered for port " + req.port))
-            .self("/unregisterInstance")
-            .link("instances", "/instances")
-            .build());
+        // Every entry in this map is a LIVE plugin of this JVM. Removing one here left its
+        // HTTP server bound but undiscoverable, and nothing could re-register it, so the
+        // registry and the bound ports diverged for the rest of the session. A client that
+        // wants to forget a stale entry must drop it from its own registry instead.
+        throw new eu.starsong.ghidra.server.GhydraServer.ConflictException(
+            "Instance on port " + req.port + " is live and managed by Ghidra; it cannot be unregistered through the API",
+            "INSTANCE_NOT_UNREGISTERABLE");
     }
 
     private static class PortRequest {

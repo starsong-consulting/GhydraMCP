@@ -9,12 +9,14 @@
 # Provides namespaced tools for interacting with Ghidra's reverse engineering capabilities
 import base64
 import functools
+import json
 import os
 import signal
 import sys
 import threading
 import time
-from threading import Lock
+from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
 from typing import Dict, List, Optional, Union, Any
 from urllib.parse import quote, urlencode, urlparse
 
@@ -27,19 +29,60 @@ ALLOWED_ORIGINS = os.environ.get(
     "GHIDRA_ALLOWED_ORIGINS", "http://localhost").split(",")
 
 active_instances: Dict[int, dict] = {}
-instances_lock = Lock()
+# Reentrant on purpose: get_instance_url() may call register_instance(), which
+# acquires the same lock. A plain Lock would deadlock the calling thread.
+instances_lock = RLock()
 DEFAULT_GHIDRA_PORT = 8192
 DEFAULT_GHIDRA_HOST = "localhost"
 QUICK_DISCOVERY_RANGE = range(DEFAULT_GHIDRA_PORT, DEFAULT_GHIDRA_PORT+10)
 FULL_DISCOVERY_RANGE = range(DEFAULT_GHIDRA_PORT, DEFAULT_GHIDRA_PORT+20)
+# Upper bound on concurrent port probes during discovery.
+DISCOVERY_MAX_WORKERS = 16
 
 BRIDGE_VERSION = "v3.0.0-rc.1"
 REQUIRED_API_VERSION = 3000
 
-DEFAULT_TIMEOUT = int(os.environ.get("GHIDRA_TIMEOUT", "900"))
-DEFAULT_DECOMPILATION_TIMEOUT = int(
-    os.environ.get("GHIDRA_DECOMP_TIMEOUT", str(max(DEFAULT_TIMEOUT, 1200)))
+def _env_int(names, fallback: int) -> int:
+    """First positive integer among the given environment variable names.
+
+    The README documents GHYDRA_TIMEOUT / GHYDRA_DECOMP_TIMEOUT; the historical
+    GHIDRA_* spellings are still accepted so existing setups keep working.
+    """
+    for name in names:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return fallback
+
+
+DEFAULT_TIMEOUT = _env_int(("GHYDRA_TIMEOUT", "GHIDRA_TIMEOUT"), 900)
+DEFAULT_DECOMPILATION_TIMEOUT = _env_int(
+    ("GHYDRA_DECOMP_TIMEOUT", "GHIDRA_DECOMP_TIMEOUT"), max(DEFAULT_TIMEOUT, 1200)
 )
+
+
+def _auth_token() -> str:
+    """Bearer token for the plugin's optional authentication, or "" when off.
+
+    The Ghidra plugin answers 401 UNAUTHORIZED on every request when it runs
+    with GHYDRA_AUTH_TOKEN (or -Dghidra.mcp.auth.token) set, unless the same
+    token is presented as "Authorization: Bearer <token>". The bridge reads the
+    variable from its own environment on every request, so both sides can be
+    configured independently.
+    """
+    return (os.environ.get("GHYDRA_AUTH_TOKEN") or "").strip()
+
+
+def _auth_headers() -> dict:
+    """Authentication headers for a request, empty when auth is not configured."""
+    token = _auth_token()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 current_instance_port = DEFAULT_GHIDRA_PORT
 
@@ -66,6 +109,15 @@ The API is organized into namespaces for different types of operations:
 - namespaces_* : For namespace hierarchy
 - variables_* : For global and local variables
 - datatypes_* : For data type management
+- search : One query across functions, symbols, strings, comments and bytes
+- batch : Many analysis edits in one transaction
+- program_* : Saving, undo and redo of the open program
+
+Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+answers 401 UNAUTHORIZED to every request that carries no bearer token. The
+bridge reads GHYDRA_AUTH_TOKEN from its own environment and sends
+"Authorization: Bearer <token>" with every request, so the tools work
+unchanged on an authenticated plugin.
 """
 
 mcp = FastMCP("GhydraMCP", instructions=instructions)
@@ -98,12 +150,16 @@ def get_instance_url(port: int) -> str:
         if port in active_instances:
             return active_instances[port]["url"]
 
-        if 8192 <= port <= 65535:
-            register_instance(port)
+    # Register outside the locked region: register_instance() acquires
+    # instances_lock itself and performs network I/O, neither of which may
+    # happen while the lock is held.
+    if 8192 <= port <= 65535:
+        register_instance(port)
+        with instances_lock:
             if port in active_instances:
                 return active_instances[port]["url"]
 
-        return f"http://{ghidra_host}:{port}"
+    return f"http://{ghidra_host}:{port}"
 
 def validate_origin(headers: dict) -> bool:
     """Validate request origin against allowed origins"""
@@ -134,7 +190,28 @@ def _extract_requested_decompile_timeout(params: dict | None = None) -> int:
     except (TypeError, ValueError):
         return DEFAULT_DECOMPILATION_TIMEOUT
 
-def _make_request(method: str, port: int, endpoint: str, params: dict | None = None, 
+def _http_get_with_retry(url: str, timeout: float, attempts: int = 2, **kwargs):
+    """GET a URL, retrying once on a transient connection reset.
+
+    Concurrent probes against the same host can reset a connection that a
+    serial scan never lost, so a single retry keeps the result identical to
+    the serial behaviour. Timeouts are final and are not retried: a port
+    that times out is simply not answering.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return requests.get(url, timeout=timeout, **kwargs)
+        except requests.exceptions.Timeout:
+            raise
+        except requests.exceptions.ConnectionError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+    raise last_exc
+
+
+def _make_request(method: str, port: int, endpoint: str, params: dict | None = None,
                  json_data: dict | None = None, data: str | None = None, 
                  headers: dict | None = None) -> dict:
     """Internal helper to make HTTP requests and handle common errors."""
@@ -145,7 +222,11 @@ def _make_request(method: str, port: int, endpoint: str, params: dict | None = N
         'Accept': 'application/json',
         'X-Request-ID': f"mcp-bridge-{int(time.time() * 1000)}"
     }
-    
+
+    # Auth is optional on the plugin side but mandatory when it is configured:
+    # without the bearer token every request comes back as 401 UNAUTHORIZED.
+    request_headers.update(_auth_headers())
+
     if headers:
         request_headers.update(headers)
 
@@ -245,7 +326,7 @@ def _make_request(method: str, port: int, endpoint: str, params: dict | None = N
             suggested_timeout = max(requested_timeout * 2, DEFAULT_DECOMPILATION_TIMEOUT)
             timeout_message += (
                 f" Decompilation can take longer for large functions; retry with a higher timeout "
-                f"(for example timeout={suggested_timeout}) and/or increase GHIDRA_TIMEOUT."
+                f"(for example timeout={suggested_timeout}) and/or increase GHYDRA_TIMEOUT."
             )
         return {
             "success": False,
@@ -286,7 +367,8 @@ def safe_put(port: int, endpoint: str, data: dict) -> dict:
     headers = data.pop("headers", None) if isinstance(data, dict) else None
     return _make_request("PUT", port, endpoint, json_data=data, headers=headers)
 
-def safe_post(port: int, endpoint: str, data: Union[dict, str]) -> dict:
+def safe_post(port: int, endpoint: str, data: Union[dict, str],
+              params: dict | None = None) -> dict:
     """Perform a POST request to a specific Ghidra instance with JSON or text payload"""
     headers = None
     json_payload = None
@@ -298,16 +380,64 @@ def safe_post(port: int, endpoint: str, data: Union[dict, str]) -> dict:
     else:
         text_payload = data
 
-    return _make_request("POST", port, endpoint, json_data=json_payload, data=text_payload, headers=headers)
+    return _make_request("POST", port, endpoint, params=params,
+                         json_data=json_payload, data=text_payload, headers=headers)
 
 def safe_patch(port: int, endpoint: str, data: dict) -> dict:
     """Perform a PATCH request to a specific Ghidra instance with JSON payload"""
     headers = data.pop("headers", None) if isinstance(data, dict) else None
     return _make_request("PATCH", port, endpoint, json_data=data, headers=headers)
 
-def safe_delete(port: int, endpoint: str) -> dict:
+def safe_delete(port: int, endpoint: str, params: dict | None = None) -> dict:
     """Perform a DELETE request to a specific Ghidra instance"""
-    return _make_request("DELETE", port, endpoint)
+    return _make_request("DELETE", port, endpoint, params=params)
+
+
+def _unwrap_result(response: dict) -> dict:
+    """Return the plugin payload of a successful response.
+
+    The REST API wraps every payload in {"success": true, "result": {...}}.
+    The tools that expose a structured payload return it directly, so the
+    tool result carries exactly the documented fields. An error response is
+    passed through unchanged: an API error never becomes a fake success.
+    """
+    if not isinstance(response, dict):
+        return response
+    if response.get("success") is False:
+        return response
+    result = response.get("result")
+    if isinstance(result, dict):
+        return result
+    return response
+
+
+def _coerce_operations(operations) -> list:
+    """Accept the batch operations as a list or as a JSON string.
+
+    Some MCP hosts flatten a nested object into its JSON text before it
+    reaches the server, so the argument can arrive as a string.
+    """
+    if operations is None:
+        return []
+    if isinstance(operations, list):
+        return operations
+    if isinstance(operations, str):
+        text = operations.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(
+                "operations must be a list of operation objects, or a JSON string "
+                f"holding one: {exc}"
+            ) from exc
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+        raise ValueError("operations must decode to a list of operation objects")
+    raise ValueError("operations must be a list of operation objects, or a JSON string")
 
 
 # ================= Text Formatters =================
@@ -896,6 +1026,23 @@ def format_project_files(response: dict, **kwargs) -> str:
     return "\n".join(lines)
 
 
+def format_program_closed(response: dict, **kwargs) -> str:
+    """Format a closed-program result as plain text"""
+    if not response.get("success", False):
+        return format_error(response)
+
+    result = response.get("result", {})
+    if not isinstance(result, dict):
+        result = {}
+
+    name = result.get("name", "???")
+    program_id = result.get("programId", "")
+    lines = [f"Closed program: {name}"]
+    if program_id:
+        lines.append(f"Program id:  {program_id}")
+    return "\n".join(lines)
+
+
 def format_simple_result(response: dict, success_msg: str = "Done", **kwargs) -> str:
     """Format a simple success/error response"""
     if not response.get("success", False):
@@ -1143,6 +1290,7 @@ FORMATTERS = {
     "projects_get": format_generic_dict,
     "programs_list": format_generic_list,
     "programs_get": format_generic_dict,
+    "programs_delete": format_program_closed,
     "project_info": format_project_info,
     "project_list_files": format_project_files,
     "classes_list": format_classes_list,
@@ -1304,7 +1452,7 @@ def register_instance(port: int, url: str | None = None) -> str:
     try:
         # Check for HATEOAS API by checking plugin-version endpoint
         test_url = f"{url}/plugin-version"
-        response = requests.get(test_url, timeout=2)
+        response = _http_get_with_retry(test_url, timeout=2, headers=_auth_headers())
         
         if not response.ok:
             return f"Error: Instance at {url} is not responding properly to HATEOAS API"
@@ -1330,7 +1478,7 @@ def register_instance(port: int, url: str | None = None) -> str:
                             print(error_msg, file=sys.stderr)
                             return error_msg
                         
-                        print(f"Connected to Ghidra plugin version {plugin_version} with API version {api_version}")
+                        print(f"Connected to Ghidra plugin version {plugin_version} with API version {api_version}", file=sys.stderr)
             except Exception as e:
                 print(f"Error parsing plugin version: {e}", file=sys.stderr)
             
@@ -1338,7 +1486,7 @@ def register_instance(port: int, url: str | None = None) -> str:
             info_url = f"{url}/program"
             
             try:
-                info_response = requests.get(info_url, timeout=2)
+                info_response = _http_get_with_retry(info_url, timeout=2, headers=_auth_headers())
                 if info_response.ok:
                     try:
                         info_data = info_response.json()
@@ -1381,73 +1529,187 @@ def register_instance(port: int, url: str | None = None) -> str:
     except Exception as e:
         return f"Error: Could not connect to instance at {url}: {str(e)}"
 
+def _probe_instance_port(port: int, url: str, timeout: float) -> dict | None:
+    """Probe a single port for a GhydraMCP instance.
+
+    Performs network I/O only - the caller must not hold instances_lock.
+    Returns the discovery report entry for a live instance, or None.
+
+    A connection that is refused or reset is retried once: concurrent probes
+    on the same host can transiently reset a connection that a serial scan
+    never lost, and a live instance must not be dropped because of it.
+    """
+    response = None
+    for attempt in range(2):
+        try:
+            # Try HATEOAS API via plugin-version endpoint
+            response = _http_get_with_retry(
+                f"{url}/plugin-version",
+                timeout=timeout,
+                headers={**_auth_headers(),
+                         'Accept': 'application/json',
+                         'X-Request-ID': f"discovery-{int(time.time() * 1000)}"},
+            )
+            break
+        except requests.exceptions.Timeout:
+            # Timeout or other transport error: the port is not answering.
+            # (ConnectTimeout is a ConnectionError too, so it must be caught
+            # here first - a timeout is final, exactly as in the serial scan.)
+            return None
+        except requests.exceptions.ConnectionError:
+            if attempt == 0:
+                time.sleep(0.05)
+                continue
+            return None
+        except requests.exceptions.RequestException:
+            return None
+
+    try:
+        if response is None or not response.ok:
+            return None
+
+        # Further validate it's a GhydraMCP instance by checking response format
+        try:
+            json_data = response.json()
+        except (ValueError, KeyError):
+            # Not a valid JSON response or missing expected keys
+            print(f"Port {port} returned non-HATEOAS response", file=sys.stderr)
+            return None
+
+        if not ("success" in json_data and json_data["success"] and "result" in json_data):
+            return None
+
+        # Looks like a valid HATEOAS API response
+        # Instead of relying only on register_instance, which already checks program info,
+        # extract additional information here for more detailed discovery results
+        result = register_instance(port, url)
+        with instances_lock:
+            registered = port in active_instances
+        if not registered:
+            # The registration request itself was reset; retry it so the
+            # instance is not reported without its project details.
+            result = register_instance(port, url)
+            with instances_lock:
+                registered = port in active_instances
+
+        # Initialize report info
+        instance_info = {
+            "port": port,
+            "url": url
+        }
+
+        # Extract version info for reporting
+        if isinstance(json_data["result"], dict):
+            instance_info["plugin_version"] = json_data["result"].get("plugin_version", "unknown")
+            instance_info["api_version"] = json_data["result"].get("api_version", "unknown")
+        else:
+            instance_info["plugin_version"] = "unknown"
+            instance_info["api_version"] = "unknown"
+
+        # Include project details from registered instance in the report
+        with instances_lock:
+            if port in active_instances:
+                instance_info["project"] = active_instances[port].get("project", "")
+                instance_info["file"] = active_instances[port].get("file", "")
+
+        instance_info["result"] = result
+        return instance_info
+
+    except requests.exceptions.RequestException:
+        # Instance not available, just continue
+        return None
+
+
 def _discover_instances(port_range, host=None, timeout=0.5) -> dict:
     """Internal function to discover NEW Ghidra instances by scanning ports
 
     This function only returns newly discovered instances that weren't already
     in the active_instances registry. Use instances_discover() for a complete
     list including already known instances.
+
+    Ports are probed concurrently so a scan of N ports costs roughly one
+    timeout instead of N. Results are returned in ascending port order.
     """
     found_instances = []
     scan_host = host if host is not None else ghidra_host
 
-    for port in port_range:
-        if port in active_instances:
-            continue  # Skip already known instances
+    # Snapshot the registry under the lock, then release it: the probes below
+    # perform network I/O and must never run with instances_lock held.
+    with instances_lock:
+        known_ports = set(active_instances)
 
-        url = f"http://{scan_host}:{port}"
-        try:
-            # Try HATEOAS API via plugin-version endpoint
-            test_url = f"{url}/plugin-version"
-            response = requests.get(test_url, 
-                                  headers={'Accept': 'application/json', 
-                                           'X-Request-ID': f"discovery-{int(time.time() * 1000)}"},
-                                  timeout=timeout)
-            
-            if response.ok:
-                # Further validate it's a GhydraMCP instance by checking response format
-                try:
-                    json_data = response.json()
-                    if "success" in json_data and json_data["success"] and "result" in json_data:
-                        # Looks like a valid HATEOAS API response
-                        # Instead of relying only on register_instance, which already checks program info,
-                        # extract additional information here for more detailed discovery results
-                        result = register_instance(port, url)
-                        
-                        # Initialize report info
-                        instance_info = {
-                            "port": port, 
-                            "url": url
-                        }
-                        
-                        # Extract version info for reporting
-                        if isinstance(json_data["result"], dict):
-                            instance_info["plugin_version"] = json_data["result"].get("plugin_version", "unknown")
-                            instance_info["api_version"] = json_data["result"].get("api_version", "unknown")
-                        else:
-                            instance_info["plugin_version"] = "unknown"
-                            instance_info["api_version"] = "unknown"
-                        
-                        # Include project details from registered instance in the report
-                        if port in active_instances:
-                            instance_info["project"] = active_instances[port].get("project", "")
-                            instance_info["file"] = active_instances[port].get("file", "")
-                        
-                        instance_info["result"] = result
-                        found_instances.append(instance_info)
-                except (ValueError, KeyError):
-                    # Not a valid JSON response or missing expected keys
-                    print(f"Port {port} returned non-HATEOAS response", file=sys.stderr)
-                    continue
-            
-        except requests.exceptions.RequestException:
-            # Instance not available, just continue
-            continue
+    ports_to_scan = [port for port in port_range if port not in known_ports]
+
+    if ports_to_scan:
+        workers = min(len(ports_to_scan), DISCOVERY_MAX_WORKERS)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            # executor.map yields results in input order, so the report stays
+            # sorted by port exactly like the previous serial scan.
+            results = executor.map(
+                lambda port: _probe_instance_port(port, f"http://{scan_host}:{port}", timeout),
+                ports_to_scan,
+            )
+            for instance_info in results:
+                if instance_info is not None:
+                    found_instances.append(instance_info)
 
     return {
         "found": len(found_instances),
         "instances": found_instances
     }
+
+
+def _probe_known_instance(port: int, info: dict) -> tuple[int, str, dict | None]:
+    """Health-check one registered instance.
+
+    Performs network I/O only - the caller must not hold instances_lock.
+    Returns (port, url, refreshed_metadata_or_None). The port is returned
+    with an empty url when the instance is unreachable.
+    """
+    url = info["url"]
+    try:
+        # Check HATEOAS API via plugin-version endpoint
+        response = requests.get(f"{url}/plugin-version", timeout=1, headers=_auth_headers())
+        if not response.ok:
+            return port, url, None
+    except requests.exceptions.RequestException:
+        return port, url, None
+
+    # Update program info if available (especially to get project name)
+    metadata = {}
+    try:
+        info_response = requests.get(f"{url}/program", timeout=1, headers=_auth_headers())
+        if info_response.ok:
+            try:
+                info_data = info_response.json()
+                if "result" in info_data:
+                    result = info_data["result"]
+                    if isinstance(result, dict):
+                        # Extract project and file from programId (format: "project:/file")
+                        program_id = result.get("programId", "")
+                        if ":" in program_id:
+                            project_name, file_path = program_id.split(":", 1)
+                            metadata["project"] = project_name
+                            # Remove leading slash from file path if present
+                            if file_path.startswith("/"):
+                                file_path = file_path[1:]
+                            metadata["path"] = file_path
+
+                        # Get file name directly from the result
+                        metadata["file"] = result.get("name", "")
+
+                        # Get other metadata
+                        metadata["language_id"] = result.get("languageId", "")
+                        metadata["compiler_spec_id"] = result.get("compilerSpecId", "")
+                        metadata["image_base"] = result.get("imageBase", result.get("image_base", ""))
+            except Exception as e:
+                print(f"Error parsing info endpoint during discovery: {e}", file=sys.stderr)
+    except Exception:
+        # Non-critical, continue even if update fails
+        pass
+
+    return port, url, metadata
+
 
 def periodic_discovery():
     """Periodically discover new instances"""
@@ -1455,58 +1717,38 @@ def periodic_discovery():
         try:
             _discover_instances(FULL_DISCOVERY_RANGE, timeout=0.5)
 
+            # Snapshot the registry under the lock and release it before any
+            # network I/O, so tool calls are never blocked by the probes.
             with instances_lock:
-                ports_to_remove = []
-                for port, info in active_instances.items():
-                    url = info["url"]
-                    try:
-                        # Check HATEOAS API via plugin-version endpoint
-                        response = requests.get(f"{url}/plugin-version", timeout=1)
-                        if not response.ok:
-                            ports_to_remove.append(port)
-                            continue
-                            
-                        # Update program info if available (especially to get project name)
-                        try:
-                            info_url = f"{url}/program"
-                            info_response = requests.get(info_url, timeout=1)
-                            if info_response.ok:
-                                try:
-                                    info_data = info_response.json()
-                                    if "result" in info_data:
-                                        result = info_data["result"]
-                                        if isinstance(result, dict):
-                                            # Extract project and file from programId (format: "project:/file")
-                                            program_id = result.get("programId", "")
-                                            if ":" in program_id:
-                                                project_name, file_path = program_id.split(":", 1)
-                                                info["project"] = project_name
-                                                # Remove leading slash from file path if present
-                                                if file_path.startswith("/"):
-                                                    file_path = file_path[1:]
-                                                info["path"] = file_path
-                                            
-                                            # Get file name directly from the result
-                                            info["file"] = result.get("name", "")
-                                            
-                                            # Get other metadata
-                                            info["language_id"] = result.get("languageId", "")
-                                            info["compiler_spec_id"] = result.get("compilerSpecId", "")
-                                            info["image_base"] = result.get("imageBase", result.get("image_base", ""))
-                                except Exception as e:
-                                    print(f"Error parsing info endpoint during discovery: {e}", file=sys.stderr)
-                        except Exception:
-                            # Non-critical, continue even if update fails
-                            pass
-                            
-                    except requests.exceptions.RequestException:
-                        ports_to_remove.append(port)
+                instance_snapshot = list(active_instances.items())
 
-                for port in ports_to_remove:
-                    del active_instances[port]
-                    print(f"Removed unreachable instance on port {port}")
+            if instance_snapshot:
+                workers = min(len(instance_snapshot), DISCOVERY_MAX_WORKERS)
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    probe_results = list(executor.map(
+                        lambda item: _probe_known_instance(item[0], item[1]),
+                        instance_snapshot,
+                    ))
+
+                ports_to_remove = []
+                metadata_updates = {}
+                for port, _url, metadata in probe_results:
+                    if metadata is None:
+                        ports_to_remove.append(port)
+                    else:
+                        metadata_updates[port] = metadata
+
+                # Apply the results under the lock, without doing I/O inside it.
+                with instances_lock:
+                    for port, metadata in metadata_updates.items():
+                        if port in active_instances:
+                            active_instances[port].update(metadata)
+                    for port in ports_to_remove:
+                        if port in active_instances:
+                            del active_instances[port]
+                            print(f"Removed unreachable instance on port {port}", file=sys.stderr)
         except Exception as e:
-            print(f"Error in periodic discovery: {e}")
+            print(f"Error in periodic discovery: {e}", file=sys.stderr)
 
         time.sleep(30)
 
@@ -1517,7 +1759,7 @@ def handle_sigint(signum, frame):
 # Resources provide information that can be loaded directly into context
 # They focus on data and minimize metadata
 
-@mcp.resource(uri="/instance/{port}")
+@mcp.resource(uri="ghidra://instance/{port}")
 def ghidra_instance(port: int | None = None) -> dict:
     """Get detailed information about a Ghidra instance and the loaded program
     
@@ -1565,7 +1807,7 @@ def ghidra_instance(port: int | None = None) -> dict:
     
     return instance_info
 
-@mcp.resource(uri="/instance/{port}/function/decompile/address/{address}")
+@mcp.resource(uri="ghidra://instance/{port}/function/decompile/address/{address}")
 def decompiled_function_by_address(port: int | None = None, address: str | None = None) -> str:
     """Get decompiled C code for a function by address
     
@@ -1581,11 +1823,9 @@ def decompiled_function_by_address(port: int | None = None, address: str | None 
     
     port = _get_instance_port(port)
     
-    params = {
-        "syntax_tree": "false",
-        "style": "normalize"
-    }
-    
+    # The server only reads "timeout" from this endpoint.
+    params = {}
+
     endpoint = f"functions/{address}/decompile"
     
     response = safe_get(port, endpoint, params)
@@ -1614,7 +1854,7 @@ def decompiled_function_by_address(port: int | None = None, address: str | None 
     
     return "Error: Could not extract decompiled code from response"
 
-@mcp.resource(uri="/instance/{port}/function/decompile/name/{name}")
+@mcp.resource(uri="ghidra://instance/{port}/function/decompile/name/{name}")
 def decompiled_function_by_name(port: int | None = None, name: str | None = None) -> str:
     """Get decompiled C code for a function by name
     
@@ -1630,11 +1870,9 @@ def decompiled_function_by_name(port: int | None = None, name: str | None = None
     
     port = _get_instance_port(port)
     
-    params = {
-        "syntax_tree": "false",
-        "style": "normalize"
-    }
-    
+    # The server only reads "timeout" from this endpoint.
+    params = {}
+
     endpoint = f"functions/by-name/{quote(name)}/decompile"
     
     response = safe_get(port, endpoint, params)
@@ -1663,7 +1901,7 @@ def decompiled_function_by_name(port: int | None = None, name: str | None = None
     
     return "Error: Could not extract decompiled code from response"
 
-@mcp.resource(uri="/instance/{port}/function/info/address/{address}")
+@mcp.resource(uri="ghidra://instance/{port}/function/info/address/{address}")
 def function_info_by_address(port: int | None = None, address: str | None = None) -> dict:
     """Get detailed information about a function by address
     
@@ -1707,7 +1945,7 @@ def function_info_by_address(port: int | None = None, address: str | None = None
     # Return just the function data without API metadata
     return simplified["result"]
 
-@mcp.resource(uri="/instance/{port}/function/info/name/{name}")
+@mcp.resource(uri="ghidra://instance/{port}/function/info/name/{name}")
 def function_info_by_name(port: int | None = None, name: str | None = None) -> dict:
     """Get detailed information about a function by name
     
@@ -1751,7 +1989,7 @@ def function_info_by_name(port: int | None = None, name: str | None = None) -> d
     # Return just the function data without API metadata
     return simplified["result"]
 
-@mcp.resource(uri="/instance/{port}/function/disassembly/address/{address}")
+@mcp.resource(uri="ghidra://instance/{port}/function/disassembly/address/{address}")
 def disassembly_by_address(port: int | None = None, address: str | None = None) -> str:
     """Get disassembled instructions for a function by address
     
@@ -1811,7 +2049,7 @@ def disassembly_by_address(port: int | None = None, address: str | None = None) 
     
     return "Error: Could not extract disassembly from response"
 
-@mcp.resource(uri="/instance/{port}/function/disassembly/name/{name}")
+@mcp.resource(uri="ghidra://instance/{port}/function/disassembly/name/{name}")
 def disassembly_by_name(port: int | None = None, name: str | None = None) -> str:
     """Get disassembled instructions for a function by name
     
@@ -1870,6 +2108,53 @@ def disassembly_by_name(port: int | None = None, name: str | None = None) -> str
         return result["disassembly"]
     
     return "Error: Could not extract disassembly from response"
+
+@mcp.resource(uri="ghidra://instance/{port}/function/pcode/address/{address}")
+def pcode_by_address(port: int | None = None, address: str | None = None) -> dict:
+    """Get the SSA P-code of a function by address
+
+    Args:
+        port: Specific Ghidra instance port
+        address: Function address in hex format
+
+    Returns:
+        dict: 'function', 'operations' ([{address, order, op, output, inputs}]) and 'count'
+    """
+    if not address:
+        return {"error": "Address parameter is required"}
+
+    port = _get_instance_port(port)
+    return _unwrap_result(safe_get(port, f"functions/{address}/pcode", {"timeout": 60}))
+
+@mcp.resource(uri="ghidra://instance/{port}/function/struct-suggestions/address/{address}")
+def struct_suggestions_by_address(port: int | None = None, address: str | None = None) -> dict:
+    """Get the candidate struct layouts of a function by address
+
+    Args:
+        port: Specific Ghidra instance port
+        address: Function address in hex format
+
+    Returns:
+        dict: 'function' and 'suggestions'
+    """
+    if not address:
+        return {"error": "Address parameter is required"}
+
+    port = _get_instance_port(port)
+    return _unwrap_result(safe_get(port, f"functions/{address}/struct-suggestions", {"timeout": 60}))
+
+@mcp.resource(uri="ghidra://instance/{port}/program/undo-state")
+def program_undo_state_resource(port: int | None = None) -> dict:
+    """Get the undo/redo state of the open program
+
+    Args:
+        port: Specific Ghidra instance port
+
+    Returns:
+        dict: 'canUndo', 'canRedo', 'undoName', 'redoName', 'undoStack', 'redoStack'
+    """
+    port = _get_instance_port(port)
+    return _unwrap_result(safe_get(port, "program/undo-state"))
 
 # ================= MCP Prompts =================
 # Prompts define reusable templates for LLM interactions
@@ -2096,6 +2381,12 @@ def instances_list() -> dict:
     IMPORTANT: This performs discovery automatically. You do NOT need to call
     instances_discover() separately unless scanning a different host.
 
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED to every request that has no bearer token. The
+    bridge reads GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request, so no extra action is
+    needed here.
+
     Returns:
         dict: Contains 'instances' list with all available Ghidra instances,
               each showing port, url, project, and file
@@ -2126,6 +2417,11 @@ def instances_discover(host: str | None = None) -> dict:
     For normal usage, use instances_list() instead - it performs discovery
     automatically on the default host.
 
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED without a bearer token. The bridge reads
+    GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request.
+
     Args:
         host: Hostname or IP to scan (default: localhost/configured ghidra_host)
 
@@ -2153,11 +2449,16 @@ def instances_discover(host: str | None = None) -> dict:
 @text_output
 def instances_register(port: int, url: str | None = None) -> str:
     """Register a new Ghidra instance
-    
+
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED without a bearer token. The bridge reads
+    GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request.
+
     Args:
         port: Port number of the Ghidra instance
         url: Optional URL if different from default http://host:port
-    
+
     Returns:
         str: Confirmation message or error
     """
@@ -2167,10 +2468,15 @@ def instances_register(port: int, url: str | None = None) -> str:
 @text_output
 def instances_unregister(port: int) -> str:
     """Unregister a Ghidra instance
-    
+
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED without a bearer token. The bridge reads
+    GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request.
+
     Args:
         port: Port number of the instance to unregister
-    
+
     Returns:
         str: Confirmation message or error
     """
@@ -2184,10 +2490,15 @@ def instances_unregister(port: int) -> str:
 @text_output
 def instances_use(port: int) -> str:
     """Set the current working Ghidra instance
-    
+
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED without a bearer token. The bridge reads
+    GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request.
+
     Args:
         port: Port number of the instance to use
-        
+
     Returns:
         str: Confirmation message or error
     """
@@ -2217,6 +2528,11 @@ def instances_current() -> dict:
 
     Shows which Ghidra instance will be used when port is omitted from other tools.
     The default current instance is port 8192.
+
+    Authentication: when the Ghidra plugin runs with GHYDRA_AUTH_TOKEN set, it
+    answers 401 UNAUTHORIZED without a bearer token. The bridge reads
+    GHYDRA_AUTH_TOKEN from its own environment and sends
+    "Authorization: Bearer <token>" with every request.
 
     Returns:
         dict: Details about the current instance including port, program, and project
@@ -2362,23 +2678,26 @@ def functions_get_prev(address: str, port: int | None = None) -> dict:
 @mcp.tool()
 @text_output
 def functions_decompile(name: str | None = None, address: str | None = None,
-                        syntax_tree: bool = False, style: str = "normalize",
-                        show_constants: bool = True, timeout: int = DEFAULT_DECOMPILATION_TIMEOUT,
+                        timeout: int = DEFAULT_DECOMPILATION_TIMEOUT,
                         start_line: int | None = None, end_line: int | None = None, max_lines: int | None = None,
-                        port: int | None = None) -> dict:
-    """Get decompiled code for a function with optional line filtering and configurable options
+                        port: int | None = None,
+                        style: str | None = None, syntax_tree: bool = False,
+                        with_addresses: bool = False) -> dict:
+    """Get decompiled code for a function with optional line filtering
 
     Args:
         name: Function fully-qualified name (e.g. "FOM::Read"; a bare name matches the global namespace only), mutually exclusive with address
         address: Function address in hex format (mutually exclusive with name)
-        syntax_tree: Include syntax tree (default: False)
-        style: Decompiler style (default: "normalize")
-        show_constants: Show actual constant values (strings, numbers) instead of placeholder addresses (default: True)
-        timeout: Decompilation timeout in seconds (default: GHIDRA_DECOMP_TIMEOUT or auto default)
+        timeout: Decompilation timeout in seconds (default: GHYDRA_DECOMP_TIMEOUT or auto default)
         start_line: Start at this line number (1-indexed, optional)
         end_line: End at this line number (inclusive, optional)
         max_lines: Maximum number of lines to return (optional, takes precedence over end_line)
         port: Specific Ghidra instance port (optional)
+        style: Decompiler simplification style ("decompile", "normalize", "paramid", "raw");
+            omitted means the program default
+        syntax_tree: Also return the decompiler's token tree (syntax_tree)
+        with_addresses: Also return the decompiler-line to address map, so a statement can
+            be traced back to the exact instruction (with_addresses)
 
     Returns:
         dict: Contains function information and decompiled code (potentially filtered).
@@ -2406,12 +2725,17 @@ def functions_decompile(name: str | None = None, address: str | None = None,
 
     port = _get_instance_port(port)
 
+    # The server reads "timeout" plus the real decompiler options from this
+    # endpoint; line filtering is applied client-side by the response formatter.
     params = {
-        "syntax_tree": str(syntax_tree).lower(),
-        "style": style,
-        "show_constants": str(show_constants).lower(),
         "timeout": str(timeout)
     }
+    if style:
+        params["style"] = style
+    if syntax_tree:
+        params["syntax_tree"] = "true"
+    if with_addresses:
+        params["with_addresses"] = "true"
 
     # Add line filtering parameters if provided
     if start_line is not None:
@@ -2430,6 +2754,212 @@ def functions_decompile(name: str | None = None, address: str | None = None,
     simplified = simplify_response(response)
 
     return simplified
+
+@mcp.tool()
+def functions_pcode(name: str | None = None, address: str | None = None,
+                    timeout: int = 60, port: int | None = None) -> dict:
+    """Get the SSA P-code of a function
+
+    P-code is the decompiler's intermediate representation: one entry per
+    operation, with its address, order, mnemonic, output and inputs. Use it
+    when the C output hides what the code really does.
+
+    Args:
+        name: Function fully-qualified name (e.g. "FOM::Read"), mutually exclusive with address
+        address: Function address in hex format (mutually exclusive with name)
+        timeout: Decompilation timeout in seconds (default: 60)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'function', 'operations' ([{address, order, op, output, inputs}]) and 'count'
+    """
+    if not name and not address:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "Either name or address parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+
+    if address:
+        endpoint = f"functions/{address}/pcode"
+    else:
+        endpoint = f"functions/by-name/{quote(name)}/pcode"
+
+    response = safe_get(port, endpoint, {"timeout": timeout})
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_struct_suggestions(address: str, timeout: int = 60,
+                                 port: int | None = None) -> dict:
+    """Suggest struct layouts for the pointers a function accesses
+
+    The decompiler sees constant offsets into a base pointer; this tool turns
+    those accesses into candidate struct layouts, so a struct can be created
+    with the fields the code really uses.
+
+    Args:
+        address: Function address in hex format
+        timeout: Decompilation timeout in seconds (default: 60)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'function' and 'suggestions'
+              ([{base, totalSize, accesses, fields: [{offset, size, accesses, typeHint}]}])
+    """
+    port = _get_instance_port(port)
+
+    response = safe_get(port, f"functions/{address}/struct-suggestions", {"timeout": timeout})
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_patch(address: str, assembly: str, dry_run: bool = False,
+                    port: int | None = None) -> dict:
+    """Assemble replacement instructions at an address
+
+    This is the write half of the decompile/patch loop: assemble new
+    instructions, apply them in one transaction, then decompile again to see
+    the effect.
+
+    Args:
+        address: Address to patch, in hex format
+        assembly: Assembly text, one instruction per line (e.g. "mov eax, 1")
+        dry_run: When true, assemble only and return the bytes without
+            writing anything (default: false, i.e. the patch is applied)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'address', 'assembly', 'beforeHex', 'afterHex', 'length' and 'applied'
+              (applied is false for a dry run)
+    """
+    if not assembly:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "assembly parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+
+    payload = {"assembly": assembly, "dryRun": bool(dry_run)}
+    response = safe_post(port, f"functions/{address}/patch", payload)
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_decompile_snapshot(address: str, timeout: int = 60,
+                                 port: int | None = None) -> dict:
+    """Remember the current decompilation of a function so it can be diffed later
+
+    Takes a snapshot of the decompiled output of a function. Later,
+    functions_decompile_diff() compares a fresh decompilation against it, so a
+    rename, a retype or a patch can be reviewed line by line.
+
+    Args:
+        address: Function address in hex format
+        timeout: Decompilation timeout in seconds (default: 60)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'functionName', 'functionAddress', 'timestamp' and 'lines'
+    """
+    port = _get_instance_port(port)
+
+    response = safe_post(port, f"functions/{address}/decompile/snapshot", {},
+                         params={"timeout": timeout})
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_decompile_diff(address: str, context: int = 3, timeout: int = 60,
+                              port: int | None = None) -> dict:
+    """Diff the stored snapshot of a function against a fresh decompilation
+
+    Requires a snapshot: call functions_decompile_snapshot() first.
+
+    Args:
+        address: Function address in hex format
+        context: Unchanged lines kept around each change (default: 3)
+        timeout: Decompilation timeout in seconds (default: 60)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'added', 'removed', 'changed', 'lines' and 'previousTimestamp'
+    """
+    port = _get_instance_port(port)
+
+    params = {"context": context, "timeout": timeout}
+    response = safe_get(port, f"functions/{address}/decompile/diff", params)
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_decompile_job(address: str, timeout: int = 60,
+                             port: int | None = None) -> dict:
+    """Start a background decompilation and return a job id
+
+    The plugin answers 202 immediately, so a long decompilation never holds a
+    request open. Poll with functions_decompile_job_status() and stop it with
+    functions_decompile_job_cancel().
+
+    Args:
+        address: Function address in hex format
+        timeout: Decompilation timeout in seconds (default: 60)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'jobId' and 'status' (running, cancelling, done or failed)
+    """
+    port = _get_instance_port(port)
+
+    response = safe_post(port, f"functions/{address}/decompile/jobs", {},
+                         params={"timeout": timeout})
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_decompile_job_status(job_id: str, port: int | None = None) -> dict:
+    """Poll a background decompilation
+
+    Args:
+        job_id: Job id returned by functions_decompile_job()
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'jobId', 'status' (running, cancelling, done or failed), plus
+              'result' when it is done and 'error' when it failed
+    """
+    port = _get_instance_port(port)
+
+    response = safe_get(port, f"decompile/jobs/{quote(job_id)}")
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def functions_decompile_job_cancel(job_id: str, port: int | None = None) -> dict:
+    """Ask a background decompilation to stop
+
+    Args:
+        job_id: Job id returned by functions_decompile_job()
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'jobId' and 'cancelRequested'
+    """
+    port = _get_instance_port(port)
+
+    response = safe_post(port, f"decompile/jobs/{quote(job_id)}/cancel", {})
+    return _unwrap_result(response)
+
 
 @mcp.tool()
 @text_output
@@ -3629,6 +4159,114 @@ def functions_set_comment(address: str, comment: str = "", port: int | None = No
     return comments_set(address=address, comment=comment, comment_type="pre", port=port_to_use)
 
 
+# ================= Search and Batch =================
+
+@mcp.tool()
+def search(query: str, kinds: str | list | None = None, limit: int = 100,
+           port: int | None = None) -> dict:
+    """Search the open program in one query
+
+    One query across functions, symbols, strings, comments and bytes.
+
+    Args:
+        query: Text to search for
+        kinds: Kinds to search, comma separated ("functions", "symbols", "strings",
+            "comments", "bytes"); omitted means all of them
+        limit: Maximum number of hits to return (default: 100)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'query', 'kinds', 'count', 'counts' (hits per kind) and 'hits'
+              ([{kind, name, address, snippet}])
+    """
+    if not query:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "query parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+
+    params = {"q": query, "limit": limit}
+    if kinds:
+        if isinstance(kinds, (list, tuple)):
+            kinds = ",".join(str(k).strip() for k in kinds if str(k).strip())
+        if kinds:
+            params["kinds"] = kinds
+
+    response = safe_get(port, "search", params)
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def batch(operations: list | str, stop_on_error: bool = True,
+          port: int | None = None) -> dict:
+    """Apply many analysis edits in ONE Ghidra transaction
+
+    Every operation runs inside a single transaction, so a batch of hundreds of
+    edits is both fast and reversible as a unit (see program_undo).
+
+    Args:
+        operations: List of operations, each a dict with an 'op' key and the
+            arguments of that operation. A JSON string holding the same list is
+            also accepted, because some hosts flatten nested objects into text.
+        stop_on_error: When true (default), the first failure rolls the whole
+            batch back
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'applied', 'failed', 'rolledBack' and 'results'
+              ([{index, op, ok, error, result}])
+
+    Supported operations (op -> arguments):
+        rename_function        address, new_name
+        set_function_comment   address, comment
+        set_function_signature address, signature
+        create_function        address, name
+        delete_function        address
+        rename_data            address, name
+        set_data_type          address, data_type
+        rename_symbol          address, new_name
+        delete_symbol          address
+        create_struct          name, category, size, description
+        add_struct_field       struct_name, field_name, field_type, offset, comment
+        delete_struct          name
+        set_comment            address, comment_type, comment
+        write_memory           address, bytes
+    """
+    port = _get_instance_port(port)
+
+    try:
+        ops = _coerce_operations(operations)
+    except ValueError as exc:
+        return {
+            "success": False,
+            "error": {
+                "code": "INVALID_OPERATIONS",
+                "message": str(exc)
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    if not ops:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "operations is required and must not be empty"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    payload = {"operations": ops, "stopOnError": bool(stop_on_error)}
+    response = safe_post(port, "batch", payload)
+    return _unwrap_result(response)
+
+
 # ================= Project Management =================
 
 @mcp.tool()
@@ -3766,37 +4404,108 @@ def programs_list(project: str | None = None, offset: int = 0, limit: int = 100,
 @mcp.tool()
 @text_output
 def programs_get(program_id: str = "current", port: int | None = None) -> dict:
-    """Get program details by program ID or 'current'
+    """Get details of a program
+
+    The plugin exposes GET /programs/{id}. The id may be "current" (the open
+    program), the programId reported by programs_list() ("project:/path/file"),
+    a project path, or a plain file name. The id is sent as it is, because it
+    can contain slashes.
 
     Args:
-        program_id: Program ID (e.g. 'MyProj:/sample.bin') or 'current'
+        program_id: Program id, 'current', a project path or a file name
         port: Specific Ghidra instance port (optional)
 
     Returns:
-        dict: Program details
+        dict: Program details (an open program answers with the full snapshot,
+              a program that is only in the project answers with its file entry)
     """
+    if not program_id:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "program_id parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
     port = _get_instance_port(port)
-    endpoint = "programs/current" if program_id == "current" else f"programs/{quote(program_id, safe='')}"
-    response = safe_get(port, endpoint)
+    # The id can contain slashes ("project:/path/file"), so it is not quoted:
+    # the plugin reads the raw path after /programs.
+    response = safe_get(port, f"programs/{program_id}")
     return simplify_response(response)
 
 
 @mcp.tool()
 @text_output
-def programs_delete(program_id: str = "current", port: int | None = None) -> dict:
-    """Delete/close a program by program ID or 'current'
+def programs_delete(program_id: str = "current", force: bool = False,
+                    port: int | None = None) -> dict:
+    """Close an open program
+
+    Answers 409 when the program has unsaved changes, unless force is set:
+    closing a program with unsaved work would discard it silently.
 
     Args:
-        program_id: Program ID or 'current'
+        program_id: Program id, 'current', a project path or a file name
+        force: Close the program even when it has unsaved changes (default:
+            false, i.e. the plugin refuses and asks for force=true)
         port: Specific Ghidra instance port (optional)
 
     Returns:
-        dict: Operation result
+        dict: Close result ('closed', 'programId', 'name')
     """
+    if not program_id:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "program_id parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
     port = _get_instance_port(port)
-    endpoint = "programs/current" if program_id == "current" else f"programs/{quote(program_id, safe='')}"
-    response = safe_delete(port, endpoint)
-    return simplify_response(response)
+    # The id can contain slashes, so it is sent raw, like programs_get does.
+    endpoint = f"programs/{program_id}"
+    params = {"force": "true" if force else "false"}
+
+    response = safe_delete(port, endpoint, params)
+    return simplify_response(_explain_program_delete_error(response))
+
+
+def _explain_program_delete_error(response: dict) -> dict:
+    """Make the plugin's close refusals actionable.
+
+    The plugin answers 409 PROGRAM_HAS_UNSAVED_CHANGES and 404
+    PROGRAM_NOT_OPEN; both are rephrased here so the reason and the way out
+    are in one message, and the error code is kept.
+    """
+    if not isinstance(response, dict):
+        return response
+
+    error = response.get("error")
+    if not isinstance(error, dict):
+        return response
+
+    code = error.get("code")
+    message = error.get("message") or ""
+
+    if code == "PROGRAM_HAS_UNSAVED_CHANGES":
+        hint = ("The program has unsaved changes (PROGRAM_HAS_UNSAVED_CHANGES): "
+                "call programs_save() to keep them, or retry with force=true to "
+                "discard them and close it.")
+    elif code == "PROGRAM_NOT_OPEN":
+        hint = ("No open program matches that id (PROGRAM_NOT_OPEN): use "
+                "programs_list() to see which programs are open, or open the "
+                "file first.")
+    else:
+        return response
+
+    response["error"] = {
+        "code": code,
+        "message": f"{message} {hint}".strip()
+    }
+    return response
 
 
 @mcp.tool()
@@ -3817,6 +4526,54 @@ def programs_save(all: bool = False, port: int | None = None) -> dict:
     endpoint = "program/save?all=true" if all else "program/save"
     response = safe_post(port, endpoint, {})
     return simplify_response(response)
+
+
+@mcp.tool()
+def program_undo_state(port: int | None = None) -> dict:
+    """Show what can be undone and redone in the open program
+
+    Args:
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'canUndo', 'canRedo', 'undoName', 'redoName', 'undoStack' and
+              'redoStack' (the transaction names)
+    """
+    port = _get_instance_port(port)
+    response = safe_get(port, "program/undo-state")
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def program_undo(steps: int = 1, port: int | None = None) -> dict:
+    """Undo transactions in the open program
+
+    Args:
+        steps: How many transactions to undo (default: 1)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'undone' (the transaction names), 'canUndo' and 'canRedo'
+    """
+    port = _get_instance_port(port)
+    response = safe_post(port, "program/undo", {}, params={"steps": steps})
+    return _unwrap_result(response)
+
+
+@mcp.tool()
+def program_redo(steps: int = 1, port: int | None = None) -> dict:
+    """Redo transactions in the open program
+
+    Args:
+        steps: How many transactions to redo (default: 1)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: 'redone' (the transaction names), 'canUndo' and 'canRedo'
+    """
+    port = _get_instance_port(port)
+    response = safe_post(port, "program/redo", {}, params={"steps": steps})
+    return _unwrap_result(response)
 
 
 # Script tools

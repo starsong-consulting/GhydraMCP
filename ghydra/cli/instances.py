@@ -1,7 +1,6 @@
 """Instance management commands."""
 
 import click
-import sys
 
 from ..client.exceptions import GhidraError
 from ..utils import should_page, page_output, rich_echo
@@ -67,7 +66,6 @@ def discover(ctx, host, start_port, end_port):
         ghydra instances discover --host 192.168.1.100
         ghydra instances discover --start-port 8192 --end-port 8220
     """
-    client = ctx.obj['client']
     formatter = ctx.obj['formatter']
     config = ctx.obj['config']
 
@@ -108,7 +106,6 @@ def register(ctx, port, url):
         ghydra instances register --port 8195
         ghydra instances register --port 9000 --url http://192.168.1.100:9000
     """
-    client = ctx.obj['client']
     formatter = ctx.obj['formatter']
     config = ctx.obj['config']
 
@@ -201,9 +198,16 @@ def use(ctx, port):
         program_data = test_client.get('program')
         program_info = program_data.get("result", {})
 
-        # Update client's port
+        # Update client's port for this process...
         client.port = port
         client.base_url = f"http://{client.host}:{port}"
+
+        # ...and persist it, so the NEXT invocation actually talks to this instance.
+        # Without saving, the command printed "Now using ... port N" and every later
+        # command still used the old default.
+        from ..config import ConfigManager
+        config.default_port = port
+        ConfigManager.save(config, verbose=bool(ctx.obj.get('verbose')))
 
         # Save to config if desired
         if ctx.obj.get('verbose'):

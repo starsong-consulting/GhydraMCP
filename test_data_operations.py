@@ -1,418 +1,591 @@
 #!/usr/bin/env python3
 """
-Comprehensive test script for data operations in GhydraMCP.
+Test script for data operations in GhydraMCP.
 
-This script tests all data-related operations including:
-1. Creating data items with different types
-2. Renaming data items
-3. Updating data types
-4. Deleting data items
-5. Reading memory
+Covers the current REST contract of the data resource:
 
-Tests are performed using both direct HTTP API and MCP bridge interfaces.
+  POST   /data/{address}        create data of a type (201)
+  PATCH  /data/{address}        rename and/or retype
+  PATCH  /data/{address}/type   retype only (never renames)
+  DELETE /data/{address}        clear the data item
+
+and the matching MCP bridge tools (data_create, data_rename, data_set_type,
+data_delete, memory_read), whose results the bridge renders as plain text.
+
+Every mutation is reverted in a `finally` block, so a failed check can never
+leave the user's program renamed, retyped or holding a stray data item.
+
+Exit codes:
+  0  every check that ran passed
+  1  at least one check failed
+  2  nothing was verified (no Ghidra instance on the configured host/port)
 """
-import json
 import logging
+import os
 import sys
-import time
-import requests
-import anyio
-from typing import Dict, Any
-from urllib.parse import quote
+from datetime import timedelta
 
+import anyio
+import requests
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-# Configure logging
+# Host/port of the Ghidra instance under test. "127.0.0.1" instead of
+# "localhost": the name resolves to two addresses, so every probe would first
+# waste a connection attempt on the address that is not listening.
+GHYDRAMCP_TEST_HOST = os.getenv('GHYDRAMCP_TEST_HOST') or '127.0.0.1'
+GHYDRAMCP_TEST_PORT = int(os.getenv('GHYDRAMCP_TEST_PORT', '8192'))
+BASE_URL = f"http://{GHYDRAMCP_TEST_HOST}:{GHYDRAMCP_TEST_PORT}"
+
+# Every HTTP call carries a timeout: without one a dead server hangs the suite.
+HTTP_TIMEOUT = 10
+PROBE_TIMEOUT = 2
+
+# Bridge-side timeouts, in seconds. Without them the bridge waits 900s before
+# giving up on a request, which turns a wedged Ghidra into a wedged suite.
+BRIDGE_TIMEOUT = "60"
+BRIDGE_DECOMP_TIMEOUT = "120"
+
+SESSION_TIMEOUT_SECONDS = 600
+RPC_TIMEOUT_SECONDS = 180
+
+BRIDGE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "bridge_mcp_hydra.py")
+
+# Exit codes
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_SKIPPED = 2
+
+# Data types that are safe to restore: fixed length, and their name resolves
+# back to the same type through the type parser.
+SAFE_TYPES = {
+    "byte", "ubyte", "sbyte", "char", "uchar", "boolean", "bool",
+    "word", "uword", "short", "ushort", "dword", "udword", "int", "uint",
+    "qword", "uqword", "long", "ulong", "longlong", "ulonglong",
+    "float", "double",
+}
+
+# Prefixes Ghidra uses for the labels it generates itself. Renaming one of
+# those and restoring it would leave a user-defined symbol behind, so those
+# items are not used for the rename check.
+AUTO_LABEL_PREFIXES = (
+    "DAT_", "LAB_", "PTR_", "UNK_", "SUB_", "FLT_", "FUN_", "ALT_",
+    "stru_", "u_", "s_", "undefined", "code", "switchD_", "EX_", "IN_",
+)
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("data_test")
 
-# Configure default test values
-GHIDRA_PORT = 8192
-DEFAULT_MEMORY_ADDRESS = "08000200"  # Fallback test address
 
-def wait_for_program_loaded(port=GHIDRA_PORT, timeout=20):
-    """Wait for a Ghidra program to be loaded."""
-    for _ in range(timeout // 2):
+class SkipCheck(Exception):
+    """Raised by a check that has nothing to assert on."""
+
+
+class CheckRunner:
+    """Runs the named checks of a suite and keeps the tally."""
+
+    def __init__(self, title):
+        self.title = title
+        self.passed = 0
+        self.failures = []
+        self.skips = []
+
+    async def run(self, name, check, *args, **kwargs):
+        """Run one check and record it as passed, failed or skipped."""
         try:
-            response = requests.get(f"http://localhost:{port}/program")
-            if response.status_code == 200:
-                data = json.loads(response.text)
-                if data.get("success", False):
-                    logger.info(f"Program loaded: {data['result']['name']}")
-                    return True
+            result = check(*args, **kwargs)
+            if hasattr(result, "__await__"):
+                await result
+        except SkipCheck as e:
+            logger.info(f"SKIP  {name}: {e}")
+            self.skips.append((name, str(e)))
         except Exception as e:
-            logger.warning(f"Error checking program status: {e}")
-        
-        logger.info("Waiting for program to load...")
-        time.sleep(2)
-    
-    logger.error("Timed out waiting for program to load")
-    return False
+            logger.error(f"FAIL  {name}: {e}")
+            self.failures.append((name, str(e)))
+        else:
+            self.passed += 1
+            logger.info(f"PASS  {name}")
 
-def find_valid_addresses(port=GHIDRA_PORT) -> list:
-    """Find valid memory addresses for testing by checking memory map."""
+    def report(self):
+        """Print the tally and return the process exit code."""
+        total = self.passed + len(self.failures) + len(self.skips)
+        logger.info(f"{self.title}: {self.passed}/{total} checks passed, "
+                    f"{len(self.failures)} failed, {len(self.skips)} skipped")
+        for name, reason in self.failures:
+            print(f"FAILED: {name}: {reason}", file=sys.stderr)
+        for name, reason in self.skips:
+            print(f"SKIPPED: {name}: {reason}", file=sys.stderr)
+
+        if self.failures:
+            return EXIT_FAILED
+        if self.passed == 0:
+            # Nothing was verified: this is a skip, never a pass.
+            return EXIT_SKIPPED
+        return EXIT_OK
+
+
+class TimeoutSession(requests.Session):
+    """Session that applies a default timeout to every request."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", HTTP_TIMEOUT)
+        return super().request(method, url, **kwargs)
+
+
+SESSION = TimeoutSession()
+
+
+def bridge_env():
+    """Environment for the bridge process: the current environment plus our timeouts."""
+    env = dict(os.environ)
+    env["GHIDRA_TIMEOUT"] = BRIDGE_TIMEOUT
+    env["GHIDRA_DECOMP_TIMEOUT"] = BRIDGE_DECOMP_TIMEOUT
+    env["GHIDRA_HOST"] = GHYDRAMCP_TEST_HOST
+    return env
+
+
+def raw_text(result):
+    """Return the concatenated text payload of an MCP tool result."""
+    content = getattr(result, "content", None) or []
+    return "\n".join(getattr(item, "text", "") for item in content).strip()
+
+
+def tool_text(result, what):
+    """Return the text payload of a tool result that is expected to succeed."""
+    assert result is not None, f"{what}: no result returned"
+    text = raw_text(result)
+    assert not getattr(result, "isError", False), f"{what}: tool reported an error: {text}"
+    assert text, f"{what}: tool returned empty text"
+    return text
+
+
+async def use_instance(session):
+    """Point the bridge at the instance under test.
+
+    The bridge defaults to port 8192, which is not necessarily the instance
+    this suite probed.
+    """
+    result = tool_text(
+        await session.call_tool("instances_use", arguments={"port": GHYDRAMCP_TEST_PORT}),
+        "instances_use")
+    assert not result.startswith("Error:"), f"instances_use failed: {result}"
+    assert f"port {GHYDRAMCP_TEST_PORT}" in result, \
+        f"instances_use reported the wrong port: {result}"
+
+
+def server_available():
+    """True when a Ghidra instance answers on the configured host and port."""
     try:
-        response = requests.get(f"http://localhost:{port}/memory")
-        memory_info = json.loads(response.text)
-        
-        memory_blocks = memory_info.get("result", [])
-        valid_addresses = []
-        
-        # First try to find a RAM block
-        for block in memory_blocks:
-            if "start" in block and "name" in block and "RAM" in block["name"].upper():
-                addr_base = int(block["start"], 16)
-                for i in range(10):
-                    valid_addresses.append(f"{addr_base + i*4:08x}")
-                return valid_addresses
-        
-        # If no RAM blocks, try any memory block
-        for block in memory_blocks:
-            if "start" in block:
-                addr_base = int(block["start"], 16)
-                for i in range(10):
-                    valid_addresses.append(f"{addr_base + i*4:08x}")
-                return valid_addresses
-    
-    except Exception as e:
-        logger.error(f"Error getting memory map: {e}")
-    
-    # Fallback addresses if cannot determine from memory map
-    return ["08000100", "08000104", "08000108", "0800010c", "08000110"]
+        response = SESSION.get(f"{BASE_URL}/info", timeout=PROBE_TIMEOUT)
+    except requests.exceptions.RequestException:
+        return False
+    return response.status_code == 200
 
-def test_http_data_create():
-    """Test creating data items with different types using HTTP API."""
-    if not wait_for_program_loaded():
+
+def program_loaded():
+    """True when the plugin has a program open."""
+    try:
+        response = SESSION.get(f"{BASE_URL}/program")
+    except requests.exceptions.RequestException:
         return False
-    
-    addresses = find_valid_addresses()
-    if not addresses:
-        logger.error("No valid addresses found for data creation test")
+    if response.status_code != 200:
         return False
-    
-    types_to_try = ["uint", "int", "uint *", "int *", "byte", "word", "dword", "pointer"]
-    success_count = 0
-    
-    for i, data_type in enumerate(types_to_try):
-        address = addresses[i % len(addresses)]
-        logger.info(f"Testing data type: {data_type} at address {address}")
-        
-        url = f"http://localhost:{GHIDRA_PORT}/data"
-        payload = {
-            "address": address,
-            "type": data_type,
-            "newName": f"TEST_{data_type.upper()}"
-        }
-        
-        # Add size for string types
-        if data_type.lower() == "string":
-            payload["size"] = 16
-        
+    try:
+        return bool(response.json().get("success", False))
+    except ValueError:
+        return False
+
+
+def list_data(limit=1):
+    """Return the defined data items of the program."""
+    response = SESSION.get(f"{BASE_URL}/data", params={"limit": limit})
+    response.raise_for_status()
+    return response.json()
+
+
+def all_defined_addresses():
+    """Return the set of addresses that carry defined data."""
+    first = list_data(limit=1)
+    total = first.get("meta", {}).get("total", 0)
+    items = first.get("result", []) or []
+    if total > len(items):
+        items = list_data(limit=total).get("result", []) or []
+
+    addresses = set()
+    for item in items:
+        address = item.get("address")
+        if address:
+            try:
+                addresses.add(int(address, 16))
+            except ValueError:
+                continue
+    return addresses
+
+
+def find_probe_address(used=None):
+    """Find an address in a readable, non-executable block without defined data.
+
+    Returns the address as the API formats it (bare hex, same width as the
+    block start), or None when no such address exists.
+    """
+    used = used or set()
+    defined = all_defined_addresses() | used
+
+    response = SESSION.get(f"{BASE_URL}/memory", params={"limit": 100})
+    response.raise_for_status()
+    blocks = response.json().get("result", []) or []
+
+    for block in blocks:
+        if not block.get("isRead") or block.get("isExecute"):
+            continue
+        start = block.get("start")
+        if not start:
+            continue
         try:
-            response = requests.post(url, json=payload)
-            logger.info(f"Status: {response.status_code}")
-            logger.info(f"Response: {response.text}")
-            if response.status_code == 200 and json.loads(response.text).get("success", False):
-                success_count += 1
-                logger.info(f"Success with data type {data_type}")
-        except Exception as e:
-            logger.error(f"Error: {e}")
-        
-        time.sleep(0.5)
-    
-    return success_count > 0
+            base = int(start, 16)
+        except ValueError:
+            continue
 
-def test_http_data_rename():
-    """Test data rename operations using HTTP API."""
-    addresses = find_valid_addresses()
-    if not addresses:
-        return False
-    
-    test_address = addresses[0]
-    test_name = f"TEST_RENAME_{int(time.time())}"
-    
-    # First create a data item to rename
-    create_url = f"http://localhost:{GHIDRA_PORT}/data"
-    create_payload = {
-        "address": test_address,
-        "type": "int", 
-        "newName": "TEST_BEFORE_RENAME"
-    }
-    
+        width = len(start)
+        for offset in range(0x100, 0x2000, 0x10):
+            candidate = base + offset
+            # Stay clear of any defined item around the probe address.
+            if any((candidate - delta) in defined for delta in range(0, 17)):
+                continue
+            return f"{candidate:0{width}x}"
+
+    return None
+
+
+def find_data_item(require_user_label=False):
+    """Return a defined data item usable for rename/type checks, or None."""
+    first = list_data(limit=1)
+    total = first.get("meta", {}).get("total", 0)
+    items = first.get("result", []) or []
+    if total > len(items):
+        items = list_data(limit=total).get("result", []) or []
+
+    for item in items:
+        data_type = item.get("dataType") or ""
+        label = item.get("label") or ""
+        address = item.get("address")
+        if not address or data_type not in SAFE_TYPES:
+            continue
+        if require_user_label:
+            if not label or label.startswith(AUTO_LABEL_PREFIXES):
+                continue
+        return {"address": address, "label": label, "dataType": data_type}
+
+    return None
+
+
+def read_data(address):
+    """Return the data item at an address, or None when there is none."""
+    response = SESSION.get(f"{BASE_URL}/data/{address}")
+    if response.status_code != 200:
+        return None
     try:
-        create_response = requests.post(create_url, json=create_payload)
-        if create_response.status_code != 200:
-            logger.warning("Failed to create test data for rename test")
-            return False
-            
-        # Rename the data
-        rename_payload = {
-            "address": test_address,
-            "newName": test_name
-        }
-        
-        rename_response = requests.post(create_url, json=rename_payload)
-        logger.info(f"Rename response: {rename_response.status_code}")
-        logger.info(f"Rename response: {rename_response.text}")
-        
-        return rename_response.status_code == 200 and json.loads(rename_response.text).get("success", False)
-    except Exception as e:
-        logger.error(f"Error in rename test: {e}")
-        return False
+        return response.json().get("result", {})
+    except ValueError:
+        return None
 
-def test_http_data_type_change():
-    """Test changing data type using HTTP API."""
-    addresses = find_valid_addresses()
-    if not addresses:
-        return False
-    
-    test_address = addresses[1]
-    
-    # First create a data item
-    create_url = f"http://localhost:{GHIDRA_PORT}/data"
-    create_payload = {
-        "address": test_address,
-        "type": "uint", 
-        "newName": "TEST_TYPE_CHANGE"
-    }
-    
+
+def check_program_loaded():
+    """The plugin has to report a program."""
+    response = SESSION.get(f"{BASE_URL}/program")
+    assert response.status_code == 200, f"/program returned {response.status_code}"
+    data = response.json()
+    assert data.get("success") is True, f"/program did not succeed: {data.get('error')}"
+    assert data.get("result"), "/program returned no program information"
+
+
+def check_data_create():
+    """POST /data/{address} creates a data item and DELETE /data/{address} clears it."""
+    probe = find_probe_address()
+    if probe is None:
+        raise SkipCheck("no free address in a non-executable memory block")
+
+    created = None
     try:
-        create_response = requests.post(create_url, json=create_payload)
-        if create_response.status_code != 200:
-            logger.warning("Failed to create test data for type change test")
-            return False
-            
-        # Change the type
-        type_url = f"http://localhost:{GHIDRA_PORT}/data/type"
-        type_payload = {
-            "address": test_address,
-            "type": "byte"
-        }
-        
-        type_response = requests.post(type_url, json=type_payload)
-        logger.info(f"Type change response: {type_response.status_code}")
-        logger.info(f"Type change response: {type_response.text}")
-        
-        return type_response.status_code == 200 and json.loads(type_response.text).get("success", False)
-    except Exception as e:
-        logger.error(f"Error in type change test: {e}")
-        return False
+        response = SESSION.post(f"{BASE_URL}/data/{probe}", json={"type": "byte"})
+        assert response.status_code == 201, \
+            f"POST /data/{probe} returned {response.status_code}: {response.text}"
+        data = response.json()
+        assert data.get("success") is True, f"POST /data/{probe} did not succeed: {data}"
+        created = data["result"]
+        assert created.get("address") == probe, \
+            f"the created data item is at the wrong address: {created.get('address')}"
+        assert created.get("dataType") == "byte", \
+            f"the created data item has the wrong type: {created.get('dataType')}"
+        assert created.get("isDefined") is True, \
+            f"the created data item is not defined: {created}"
 
-def test_http_data_delete():
-    """Test deleting data using HTTP API."""
-    addresses = find_valid_addresses()
-    if not addresses:
-        return False
-    
-    test_address = addresses[2]
-    
-    # First create a data item to delete
-    create_url = f"http://localhost:{GHIDRA_PORT}/data"
-    create_payload = {
-        "address": test_address,
-        "type": "int", 
-        "newName": "TEST_DELETE_ME"
-    }
-    
+        stored = read_data(probe)
+        assert stored is not None, f"the data item at {probe} was not stored"
+        assert stored.get("dataType") == "byte", \
+            f"the stored data item has the wrong type: {stored.get('dataType')}"
+    finally:
+        # Always clear the probe address again.
+        response = SESSION.delete(f"{BASE_URL}/data/{probe}")
+        assert response.status_code == 200, \
+            f"DELETE /data/{probe} returned {response.status_code}: {response.text}"
+        assert read_data(probe) is None, \
+            f"the data item at {probe} survived the delete"
+
+
+def check_data_type_change():
+    """PATCH /data/{address}/type changes the type and the old one comes back."""
+    item = find_data_item()
+    if item is None:
+        raise SkipCheck("no defined data item with a restorable type")
+
+    address = item["address"]
+    original_type = item["dataType"]
+
     try:
-        create_response = requests.post(create_url, json=create_payload)
-        if create_response.status_code != 200:
-            logger.warning("Failed to create test data for delete test")
-            return False
-            
-        # Delete the data
-        delete_url = f"http://localhost:{GHIDRA_PORT}/data/delete"
-        delete_payload = {
-            "address": test_address,
-            "action": "delete"
-        }
-        
-        delete_response = requests.post(delete_url, json=delete_payload)
-        logger.info(f"Delete response: {delete_response.status_code}")
-        logger.info(f"Delete response: {delete_response.text}")
-        
-        return delete_response.status_code == 200 and json.loads(delete_response.text).get("success", False)
-    except Exception as e:
-        logger.error(f"Error in delete test: {e}")
-        return False
+        response = SESSION.patch(f"{BASE_URL}/data/{address}/type", json={"type": "byte"})
+        assert response.status_code == 200, \
+            f"PATCH /data/{address}/type returned {response.status_code}: {response.text}"
+        data = response.json()
+        assert data.get("success") is True, f"the type change did not succeed: {data}"
+        result = data["result"]
+        assert result.get("address") == address, \
+            f"the type change touched the wrong address: {result.get('address')}"
+        assert result.get("dataType") == "byte", \
+            f"the type change did not apply: {result.get('dataType')}"
 
-def test_http_combined_operations():
-    """Test data operations that update both name and type together."""
-    addresses = find_valid_addresses()
-    if not addresses:
-        return False
-    
-    test_address = addresses[3]
-    
-    # First create a data item
-    create_url = f"http://localhost:{GHIDRA_PORT}/data"
-    create_payload = {
-        "address": test_address,
-        "type": "int", 
-        "newName": "TEST_COMBINED_ORIG"
-    }
-    
+        stored = read_data(address)
+        assert stored is not None, f"the data item at {address} disappeared"
+        assert stored.get("dataType") == "byte", \
+            f"the stored data item was not retyped: {stored.get('dataType')}"
+    finally:
+        # Always put the original type back.
+        response = SESSION.patch(f"{BASE_URL}/data/{address}/type",
+                                 json={"type": original_type})
+        assert response.status_code == 200, \
+            f"restoring the type returned {response.status_code}: {response.text}"
+        restored = read_data(address)
+        assert restored is not None, f"the data item at {address} disappeared"
+        assert restored.get("dataType") == original_type, \
+            f"the type was not restored: {restored.get('dataType')} != {original_type}"
+
+
+def check_data_rename():
+    """PATCH /data/{address} renames the item and the old name comes back."""
+    item = find_data_item(require_user_label=True)
+    if item is None:
+        raise SkipCheck("no defined data item with a user-defined label")
+
+    address = item["address"]
+    original_label = item["label"]
+    test_label = f"GHYDRA_DATA_TEST_{os.getpid()}"
+
     try:
-        create_response = requests.post(create_url, json=create_payload)
-        if create_response.status_code != 200:
-            logger.warning("Failed to create test data for combined update test")
-            return False
-            
-        # Update both name and type in one operation
-        update_url = f"http://localhost:{GHIDRA_PORT}/data"
-        update_payload = {
-            "address": test_address,
-            "newName": "TEST_COMBINED_NEW",
-            "type": "uint"
-        }
-        
-        update_response = requests.post(update_url, json=update_payload)
-        logger.info(f"Combined update response: {update_response.status_code}")
-        logger.info(f"Combined update response: {update_response.text}")
-        
-        return update_response.status_code == 200 and json.loads(update_response.text).get("success", False)
-    except Exception as e:
-        logger.error(f"Error in combined update test: {e}")
-        return False
+        response = SESSION.patch(f"{BASE_URL}/data/{address}", json={"name": test_label})
+        assert response.status_code == 200, \
+            f"PATCH /data/{address} returned {response.status_code}: {response.text}"
+        data = response.json()
+        assert data.get("success") is True, f"the rename did not succeed: {data}"
+        result = data["result"]
+        assert result.get("address") == address, \
+            f"the rename touched the wrong address: {result.get('address')}"
+        assert result.get("name") == test_label, \
+            f"the rename did not apply: {result.get('name')}"
 
-async def test_mcp_data_operations():
-    """Test data operations using the MCP bridge."""
+        stored = read_data(address)
+        assert stored is not None, f"the data item at {address} disappeared"
+        assert stored.get("label") == test_label, \
+            f"the stored data item was not renamed: {stored.get('label')}"
+    finally:
+        # Always put the original label back.
+        response = SESSION.patch(f"{BASE_URL}/data/{address}", json={"name": original_label})
+        assert response.status_code == 200, \
+            f"restoring the label returned {response.status_code}: {response.text}"
+        restored = read_data(address)
+        assert restored is not None, f"the data item at {address} disappeared"
+        assert restored.get("label") == original_label, \
+            f"the label was not restored: {restored.get('label')} != {original_label}"
+
+
+def check_data_delete():
+    """DELETE /data/{address} clears a data item that was created for the test."""
+    probe = find_probe_address()
+    if probe is None:
+        raise SkipCheck("no free address in a non-executable memory block")
+
+    response = SESSION.post(f"{BASE_URL}/data/{probe}", json={"type": "byte"})
+    assert response.status_code == 201, \
+        f"POST /data/{probe} returned {response.status_code}: {response.text}"
+    assert read_data(probe) is not None, f"the data item at {probe} was not created"
+
+    try:
+        response = SESSION.delete(f"{BASE_URL}/data/{probe}")
+        assert response.status_code == 200, \
+            f"DELETE /data/{probe} returned {response.status_code}: {response.text}"
+        data = response.json()
+        assert data.get("success") is True, f"the delete did not succeed: {data}"
+        assert read_data(probe) is None, f"the data item at {probe} survived the delete"
+    finally:
+        if read_data(probe) is not None:
+            response = SESSION.delete(f"{BASE_URL}/data/{probe}")
+            assert response.status_code == 200, \
+                f"cleanup DELETE /data/{probe} returned {response.status_code}: {response.text}"
+
+
+async def check_mcp_data_operations(session):
+    """The bridge data tools have to work and report success as text."""
+    probe = find_probe_address()
+    if probe is None:
+        raise SkipCheck("no free address in a non-executable memory block")
+
+    created = tool_text(
+        await session.call_tool("data_create", arguments={"address": probe,
+                                                          "data_type": "byte"}),
+        "data_create")
+    assert created.strip() == "Done", f"data_create returned unexpected text: {created}"
+
+    stored = read_data(probe)
+    assert stored is not None, f"data_create did not store anything at {probe}"
+    assert stored.get("dataType") == "byte", \
+        f"data_create stored the wrong type: {stored.get('dataType')}"
+
+    read = tool_text(
+        await session.call_tool("memory_read", arguments={"address": probe, "length": 4}),
+        "memory_read")
+    assert read.startswith(f"Memory at {probe}"), \
+        f"memory_read returned unexpected text: {read}"
+
+    deleted = tool_text(await session.call_tool("data_delete", arguments={"address": probe}),
+                        "data_delete")
+    assert deleted.strip() == "Done", f"data_delete returned unexpected text: {deleted}"
+    assert read_data(probe) is None, f"data_delete did not clear the item at {probe}"
+
+
+async def check_mcp_data_type_change(session):
+    """data_set_type through the bridge changes the type and reverts it."""
+    item = find_data_item()
+    if item is None:
+        raise SkipCheck("no defined data item with a restorable type")
+
+    address = item["address"]
+    original_type = item["dataType"]
+
+    try:
+        result = tool_text(
+            await session.call_tool("data_set_type",
+                                    arguments={"address": address, "data_type": "byte"}),
+            "data_set_type")
+        assert result.strip() == "Done", \
+            f"data_set_type returned unexpected text: {result}"
+
+        stored = read_data(address)
+        assert stored is not None, f"the data item at {address} disappeared"
+        assert stored.get("dataType") == "byte", \
+            f"data_set_type did not change the type: {stored.get('dataType')}"
+    finally:
+        result = tool_text(
+            await session.call_tool("data_set_type",
+                                    arguments={"address": address,
+                                              "data_type": original_type}),
+            "data_set_type(restore)")
+        assert result.strip() == "Done", \
+            f"restoring the type failed: {result}"
+        restored = read_data(address)
+        assert restored is not None, f"the data item at {address} disappeared"
+        assert restored.get("dataType") == original_type, \
+            f"the type was not restored: {restored.get('dataType')} != {original_type}"
+
+
+async def check_mcp_data_rename(session):
+    """data_rename through the bridge renames the item and reverts it."""
+    item = find_data_item(require_user_label=True)
+    if item is None:
+        raise SkipCheck("no defined data item with a user-defined label")
+
+    address = item["address"]
+    original_label = item["label"]
+    test_label = f"GHYDRA_MCP_DATA_TEST_{os.getpid()}"
+
+    try:
+        result = tool_text(
+            await session.call_tool("data_rename",
+                                    arguments={"address": address, "name": test_label}),
+            "data_rename")
+        assert result.strip() == "Done", f"data_rename returned unexpected text: {result}"
+
+        stored = read_data(address)
+        assert stored is not None, f"the data item at {address} disappeared"
+        assert stored.get("label") == test_label, \
+            f"data_rename did not rename the item: {stored.get('label')}"
+    finally:
+        result = tool_text(
+            await session.call_tool("data_rename",
+                                    arguments={"address": address, "name": original_label}),
+            "data_rename(restore)")
+        assert result.strip() == "Done", f"restoring the label failed: {result}"
+        restored = read_data(address)
+        assert restored is not None, f"the data item at {address} disappeared"
+        assert restored.get("label") == original_label, \
+            f"the label was not restored: {restored.get('label')} != {original_label}"
+
+
+async def run_suite():
+    """Run every check of this suite against a live Ghidra instance."""
+    runner = CheckRunner("Data operations tests")
+
+    await runner.run("program loaded", check_program_loaded)
+    await runner.run("data create", check_data_create)
+    await runner.run("data type change", check_data_type_change)
+    await runner.run("data rename", check_data_rename)
+    await runner.run("data delete", check_data_delete)
+
     server_parameters = StdioServerParameters(
         command=sys.executable,
-        args=["bridge_mcp_hydra.py"],
+        args=[BRIDGE_SCRIPT],
+        env=bridge_env(),
+        cwd=os.path.dirname(BRIDGE_SCRIPT),
     )
-    
-    logger.info("Connecting to MCP bridge...")
-    async with stdio_client(server_parameters) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            logger.info("Initializing session...")
-            await session.initialize()
-            
-            # First set the current instance
-            logger.info("Setting current Ghidra instance...")
-            await session.call_tool(
-                "instances_use",
-                arguments={"port": 8192}
-            )
-            
-            # Get a valid address to work with
-            addresses = find_valid_addresses()
-            test_address = addresses[4] if addresses and len(addresses) > 4 else DEFAULT_MEMORY_ADDRESS
-            
-            logger.info(f"Using address {test_address} for MCP data operations test")
-            
-            # Test data_create
-            try:
-                logger.info("Testing data_create...")
-                create_result = await session.call_tool(
-                    "data_create",
-                    arguments={"address": test_address, "data_type": "uint"}
-                )
-                create_data = json.loads(create_result.content[0].text)
-                assert create_data.get("success", False), "data_create failed"
-                logger.info("data_create passed")
-                
-                # Test data_rename
-                logger.info("Testing data_rename...")
-                test_name = f"MCP_TEST_{int(time.time())}"
-                rename_result = await session.call_tool(
-                    "data_rename",
-                    arguments={"address": test_address, "name": test_name}
-                )
-                rename_data = json.loads(rename_result.content[0].text)
-                assert rename_data.get("success", False), "data_rename failed"
-                logger.info("data_rename passed")
-                
-                # Test data_set_type
-                logger.info("Testing data_set_type...")
-                set_type_result = await session.call_tool(
-                    "data_set_type",
-                    arguments={"address": test_address, "data_type": "byte"}
-                )
-                set_type_data = json.loads(set_type_result.content[0].text)
-                assert set_type_data.get("success", False), "data_set_type failed"
-                logger.info("data_set_type passed")
-                
-                # Test memory_read on the data
-                logger.info("Testing memory_read...")
-                read_result = await session.call_tool(
-                    "memory_read",
-                    arguments={"address": test_address, "length": 4}
-                )
-                read_data = json.loads(read_result.content[0].text)
-                assert read_data.get("success", False), "memory_read failed"
-                assert "hexBytes" in read_data, "memory_read response missing hexBytes"
-                logger.info("memory_read passed")
-                
-                # Test data_delete
-                logger.info("Testing data_delete...")
-                delete_result = await session.call_tool(
-                    "data_delete",
-                    arguments={"address": test_address}
-                )
-                delete_data = json.loads(delete_result.content[0].text)
-                assert delete_data.get("success", False), "data_delete failed"
-                logger.info("data_delete passed")
-                
-                logger.info("All MCP data operations passed")
-                return True
-                
-            except Exception as e:
-                logger.error(f"Error in MCP data operations test: {e}")
-                # Try to clean up
-                try:
-                    await session.call_tool("data_delete", arguments={"address": test_address})
-                except:
-                    pass
-                return False
+
+    logger.info("Connecting to the MCP bridge...")
+    with anyio.fail_after(SESSION_TIMEOUT_SECONDS):
+        async with stdio_client(server_parameters) as (read_stream, write_stream):
+            async with ClientSession(
+                read_stream, write_stream,
+                read_timeout_seconds=timedelta(seconds=RPC_TIMEOUT_SECONDS),
+            ) as session:
+                logger.info("Initializing the session...")
+                await session.initialize()
+                await use_instance(session)
+
+                await runner.run("mcp data operations", check_mcp_data_operations, session)
+                await runner.run("mcp data type change", check_mcp_data_type_change, session)
+                await runner.run("mcp data rename", check_mcp_data_rename, session)
+
+    return runner
+
 
 def main():
-    """Main entry point for data operations tests."""
-    all_passed = True
-    
+    """Main entry point."""
+    if not server_available():
+        print(f"SKIPPED: no Ghidra instance answering on {BASE_URL}", file=sys.stderr)
+        logger.info("No Ghidra instance reachable - nothing to verify.")
+        return EXIT_SKIPPED
+
+    if not program_loaded():
+        print("SKIPPED: the Ghidra instance has no program loaded", file=sys.stderr)
+        logger.info("No program loaded - nothing to verify.")
+        return EXIT_SKIPPED
+
     try:
-        # Run HTTP API tests
-        logger.info("===== Testing HTTP API Data Operations =====")
-        
-        logger.info("----- Testing data creation -----")
-        create_result = test_http_data_create()
-        logger.info(f"Data creation test: {'PASSED' if create_result else 'FAILED'}")
-        all_passed = all_passed and create_result
-        
-        logger.info("----- Testing data rename -----")
-        rename_result = test_http_data_rename()
-        logger.info(f"Data rename test: {'PASSED' if rename_result else 'FAILED'}")
-        all_passed = all_passed and rename_result
-        
-        logger.info("----- Testing data type change -----")
-        type_result = test_http_data_type_change()
-        logger.info(f"Data type change test: {'PASSED' if type_result else 'FAILED'}")
-        all_passed = all_passed and type_result
-        
-        logger.info("----- Testing data delete -----")
-        delete_result = test_http_data_delete()
-        logger.info(f"Data delete test: {'PASSED' if delete_result else 'FAILED'}")
-        all_passed = all_passed and delete_result
-        
-        logger.info("----- Testing combined operations -----")
-        combined_result = test_http_combined_operations()
-        logger.info(f"Combined operations test: {'PASSED' if combined_result else 'FAILED'}")
-        all_passed = all_passed and combined_result
-        
-        # Run MCP bridge tests
-        logger.info("===== Testing MCP Bridge Data Operations =====")
-        mcp_result = anyio.run(test_mcp_data_operations)
-        logger.info(f"MCP data operations test: {'PASSED' if mcp_result else 'FAILED'}")
-        all_passed = all_passed and mcp_result
-        
-        logger.info(f"Overall data operations test: {'PASSED' if all_passed else 'FAILED'}")
-        if not all_passed:
-            sys.exit(1)
-            
+        runner = anyio.run(run_suite)
     except Exception as e:
-        logger.error(f"Unexpected error in data tests: {e}")
-        sys.exit(1)
+        logger.error(f"Error: {e}")
+        print(f"FAILED: the data operations suite failed: {e}", file=sys.stderr)
+        return EXIT_FAILED
+
+    return runner.report()
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

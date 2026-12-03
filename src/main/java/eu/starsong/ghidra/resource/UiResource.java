@@ -28,8 +28,12 @@ public class UiResource implements Resource {
 
     private void currentAddress(GhidraContext ctx) {
         var program = ctx.requireProgram();
-        CodeViewerService cv = ctx.tool().getService(CodeViewerService.class);
-        ProgramLocation loc = cv != null ? cv.getCurrentLocation() : null;
+        // The listing's location provider is Swing state: read it on the EDT like every
+        // other Ghidra read in this codebase.
+        ProgramLocation loc = GhidraSwing.runRead(() -> {
+            CodeViewerService cv = ctx.tool().getService(CodeViewerService.class);
+            return cv != null ? cv.getCurrentLocation() : null;
+        });
         String address = loc != null
             ? loc.getAddress().toString()
             : program.getImageBase().toString();
@@ -44,8 +48,10 @@ public class UiResource implements Resource {
 
     private void currentFunction(GhidraContext ctx) {
         var program = ctx.requireProgram();
-        CodeViewerService cv = ctx.tool().getService(CodeViewerService.class);
-        ProgramLocation loc = cv != null ? cv.getCurrentLocation() : null;
+        ProgramLocation loc = GhidraSwing.runRead(() -> {
+            CodeViewerService cv = ctx.tool().getService(CodeViewerService.class);
+            return cv != null ? cv.getCurrentLocation() : null;
+        });
         if (loc == null) {
             throw new eu.starsong.ghidra.server.GhydraServer.NotFoundException(
                 "No current UI location", "NO_CURRENT_LOCATION");

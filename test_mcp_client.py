@@ -1,522 +1,631 @@
- #!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Test script for the GhydraMCP bridge using the MCP client.
-This script tests the bridge by sending MCP requests and handling responses.
+
+The bridge renders most tool results as plain text (its @text_output decorator
+turns the HATEOAS payload into a table or a short confirmation string), so this
+suite asserts on the text the bridge really returns instead of json.loads()-ing
+a payload that is not JSON.
+
+Fixtures (the function and the data item used for the mutating checks) are
+discovered through the HTTP API, because the HTTP API returns the exact values
+the bridge only renders as a table.
+
+Exit codes:
+  0  every check that ran passed
+  1  at least one check failed
+  2  nothing was verified (no Ghidra instance on the configured host/port)
 """
-import json
 import logging
 import os
 import sys
-from typing import Any
+from datetime import timedelta
 
 import anyio
+import requests
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-# Get host and port from environment variables or use defaults
-GHYDRAMCP_TEST_HOST = os.getenv('GHYDRAMCP_TEST_HOST', 'localhost')
+# Host/port of the Ghidra instance under test. "127.0.0.1" instead of
+# "localhost": the name resolves to two addresses (::1 and 127.0.0.1), so every
+# probe would first waste a connection attempt on the address that is down.
+GHYDRAMCP_TEST_HOST = os.getenv('GHYDRAMCP_TEST_HOST') or '127.0.0.1'
 GHYDRAMCP_TEST_PORT = int(os.getenv('GHYDRAMCP_TEST_PORT', '8192'))
+BASE_URL = f"http://{GHYDRAMCP_TEST_HOST}:{GHYDRAMCP_TEST_PORT}"
 
-# Set up logging
+# Timeouts for the direct HTTP calls (fixture discovery, preflight, read-back).
+HTTP_TIMEOUT = 10
+PROBE_TIMEOUT = 2
+
+# Bridge-side timeouts, in seconds. Without them the bridge waits 900s for a
+# normal request and 1200s for a decompilation, which turns a wedged Ghidra
+# into a wedged test suite.
+BRIDGE_TIMEOUT = "60"
+BRIDGE_DECOMP_TIMEOUT = "120"
+
+# Explicit decompiler timeout for the single decompile call of this suite.
+DECOMPILE_TIMEOUT = 30
+
+# Upper bound for a whole bridge session and for a single MCP round trip.
+SESSION_TIMEOUT_SECONDS = 600
+RPC_TIMEOUT_SECONDS = 180
+
+BRIDGE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "bridge_mcp_hydra.py")
+
+# Exit codes
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_SKIPPED = 2
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp_client_test")
 
-async def assert_standard_mcp_success_response(response_content, expected_result_type=None):
-    """Helper to assert the standard HATEOAS response structure for MCP tool calls.
-    
-    HATEOAS API responses must include:
-    - id: A UUID for the request
-    - instance: The URL of the responding instance
-    - success: Boolean indicating success or failure
-    - result: The actual response data
-    - _links: HATEOAS navigation links
-    """
-    assert response_content, "Response content is empty"
+
+class SkipCheck(Exception):
+    """Raised by a check that has nothing to assert on."""
+
+
+class CheckRunner:
+    """Runs the named checks of a suite and keeps the tally."""
+
+    def __init__(self, title):
+        self.title = title
+        self.passed = 0
+        self.failures = []
+        self.skips = []
+
+    async def run(self, name, check, *args, **kwargs):
+        """Run one check and record it as passed, failed or skipped."""
+        try:
+            await check(*args, **kwargs)
+        except SkipCheck as e:
+            logger.info(f"SKIP  {name}: {e}")
+            self.skips.append((name, str(e)))
+        except Exception as e:
+            logger.error(f"FAIL  {name}: {e}")
+            self.failures.append((name, str(e)))
+        else:
+            self.passed += 1
+            logger.info(f"PASS  {name}")
+
+    def report(self):
+        """Print the tally and return the process exit code."""
+        total = self.passed + len(self.failures) + len(self.skips)
+        logger.info(f"{self.title}: {self.passed}/{total} checks passed, "
+                    f"{len(self.failures)} failed, {len(self.skips)} skipped")
+        for name, reason in self.failures:
+            print(f"FAILED: {name}: {reason}", file=sys.stderr)
+        for name, reason in self.skips:
+            print(f"SKIPPED: {name}: {reason}", file=sys.stderr)
+
+        if self.failures:
+            return EXIT_FAILED
+        if self.passed == 0:
+            # Nothing was verified: this is a skip, never a pass.
+            return EXIT_SKIPPED
+        return EXIT_OK
+
+
+def bridge_env():
+    """Environment for the bridge process: the current environment plus our timeouts."""
+    env = dict(os.environ)
+    env["GHIDRA_TIMEOUT"] = BRIDGE_TIMEOUT
+    env["GHIDRA_DECOMP_TIMEOUT"] = BRIDGE_DECOMP_TIMEOUT
+    env["GHIDRA_HOST"] = GHYDRAMCP_TEST_HOST
+    return env
+
+
+def raw_text(result):
+    """Return the concatenated text payload of an MCP tool result."""
+    content = getattr(result, "content", None) or []
+    return "\n".join(getattr(item, "text", "") for item in content).strip()
+
+
+def tool_text(result, what):
+    """Return the text payload of a tool result that is expected to succeed."""
+    assert result is not None, f"{what}: no result returned"
+    text = raw_text(result)
+    assert not getattr(result, "isError", False), f"{what}: tool reported an error: {text}"
+    assert text, f"{what}: tool returned empty text"
+    return text
+
+
+def error_text(result, what):
+    """Return the text payload of a tool result that is expected to fail."""
+    assert result is not None, f"{what}: no result returned"
+    text = raw_text(result)
+    assert getattr(result, "isError", False) or text.startswith("Error:"), \
+        f"{what}: expected a failure, got: {text}"
+    return text
+
+
+def field_value(text, label):
+    """Extract a 'Label: value' pair from the bridge's plain-text output."""
+    prefix = f"{label}:"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):].strip()
+    return None
+
+
+def http_json(path, params=None):
+    """GET a JSON document from the Ghidra HTTP API."""
+    response = requests.get(f"{BASE_URL}{path}", params=params, timeout=HTTP_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def server_available():
+    """True when a Ghidra instance answers on the configured host and port."""
     try:
-        data = json.loads(response_content[0].text)
-    except (json.JSONDecodeError, IndexError) as e:
-        assert False, f"Failed to parse JSON response: {e} - Content: {response_content}"
+        response = requests.get(f"{BASE_URL}/info", timeout=PROBE_TIMEOUT)
+    except requests.exceptions.RequestException:
+        return False
+    return response.status_code == 200
 
-    # Check for required HATEOAS fields
-    assert "id" in data, "Response missing 'id' field"
-    assert "instance" in data, "Response missing 'instance' field"
-    assert "success" in data, "Response missing 'success' field"
-    assert data["success"] is True, f"API call failed: {data.get('error', 'Unknown error')}"
-    assert "result" in data, "Response missing 'result' field"
-    
-    # HATEOAS links might be provided in several ways depending on API version
-    has_links = False
-    if "_links" in data:
-        has_links = True
-    elif "api_links" in data:
-        has_links = True
-        
-    assert has_links, "Response missing navigation links for HATEOAS (neither '_links' nor 'api_links' found)"
-    
-    # Check result type if specified
-    if expected_result_type:
-        assert isinstance(data["result"], expected_result_type), \
-            f"'result' field type mismatch: expected {expected_result_type}, got {type(data['result'])}"
-            
-    return data # Return parsed data for further checks if needed
 
-async def test_bridge():
-    """Test the bridge using the MCP client"""
-    # Configure the server parameters
+def find_function():
+    """Return {name, address, signature} for the first function, or None."""
+    try:
+        data = http_json("/functions", params={"limit": 1})
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+    items = data.get("result") or []
+    if not items:
+        return None
+    function = items[0]
+    name = function.get("name")
+    address = function.get("address")
+    if not name or not address:
+        return None
+    return {"name": name, "address": address,
+            "signature": function.get("signature", "")}
+
+
+def find_data_item():
+    """Return {address, label, dataType} for a defined data item, or None."""
+    try:
+        data = http_json("/data", params={"limit": 1})
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+    items = data.get("result") or []
+    if not items:
+        return None
+    item = items[0]
+    address = item.get("address")
+    if not address:
+        return None
+    return {"address": address,
+            "label": item.get("label", ""),
+            "dataType": item.get("dataType", "")}
+
+
+async def run_with_cleanup(action, cleanup):
+    """Run `action`, then always run `cleanup`.
+
+    Both failures are reported: when the action failed and the cleanup failed
+    too, the cleanup error is appended instead of replacing the original one.
+    """
+    action_error = None
+    cleanup_error = None
+
+    try:
+        await action()
+    except Exception as e:
+        action_error = e
+
+    try:
+        await cleanup()
+    except Exception as e:
+        cleanup_error = e
+
+    if action_error is not None:
+        if cleanup_error is not None:
+            raise AssertionError(f"{action_error} | cleanup also failed: {cleanup_error}")
+        raise action_error
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
+async def check_tool_catalog(session):
+    """Every tool this suite uses has to be exposed by the bridge."""
+    tools = await session.list_tools()
+    names = {tool.name for tool in tools.tools}
+    expected = [
+        "instances_discover", "instances_list", "instances_use", "instances_current",
+        "functions_list", "functions_get", "functions_rename", "functions_set_signature",
+        "functions_decompile", "functions_disassemble", "functions_get_variables",
+        "functions_set_comment", "comments_set", "comments_get",
+        "data_create", "data_rename", "data_set_type", "data_delete",
+        "memory_read", "ui_get_current_address", "ui_get_current_function",
+        "analysis_get_callgraph",
+    ]
+    missing = [name for name in expected if name not in names]
+    assert not missing, f"bridge does not expose: {missing}"
+    logger.info(f"Bridge exposes {len(names)} tools, all expected ones included")
+
+
+async def check_instances(session):
+    """Instance discovery and selection must work and report the right port."""
+    discovered = tool_text(await session.call_tool("instances_discover"), "instances_discover")
+    assert not discovered.startswith("Error:"), f"instances_discover failed: {discovered}"
+
+    listed = tool_text(await session.call_tool("instances_list"), "instances_list")
+    assert not listed.startswith("Error:"), f"instances_list failed: {listed}"
+
+    used = tool_text(
+        await session.call_tool("instances_use", arguments={"port": GHYDRAMCP_TEST_PORT}),
+        "instances_use")
+    assert not used.startswith("Error:"), f"instances_use failed: {used}"
+    assert f"port {GHYDRAMCP_TEST_PORT}" in used, \
+        f"instances_use reported the wrong port: {used}"
+
+    current = tool_text(await session.call_tool("instances_current"), "instances_current")
+    assert not current.startswith("Error:"), f"instances_current failed: {current}"
+    assert f"Instance :{GHYDRAMCP_TEST_PORT}" in current, \
+        f"instances_current reported the wrong instance: {current}"
+
+
+async def check_functions_read(session, func):
+    """The read-only function tools have to return usable text."""
+    listed = tool_text(
+        await session.call_tool("functions_list", arguments={"offset": 0, "limit": 5}),
+        "functions_list")
+    assert not listed.startswith("Error:"), f"functions_list failed: {listed}"
+    assert listed.startswith("Functions ("), \
+        f"functions_list returned unexpected text: {listed}"
+
+    got = tool_text(
+        await session.call_tool("functions_get", arguments={"address": func["address"]}),
+        "functions_get")
+    assert not got.startswith("Error:"), f"functions_get failed: {got}"
+    assert field_value(got, "Function") == func["name"], \
+        f"functions_get returned the wrong name: {got}"
+    assert field_value(got, "Address") == func["address"], \
+        f"functions_get returned the wrong address: {got}"
+
+    decompiled = tool_text(
+        await session.call_tool("functions_decompile",
+                                arguments={"address": func["address"],
+                                          "timeout": DECOMPILE_TIMEOUT}),
+        "functions_decompile")
+    assert not decompiled.startswith("Error:"), f"functions_decompile failed: {decompiled}"
+
+    disassembled = tool_text(
+        await session.call_tool("functions_disassemble", arguments={"address": func["address"]}),
+        "functions_disassemble")
+    assert not disassembled.startswith("Error:"), \
+        f"functions_disassemble failed: {disassembled}"
+
+    variables = tool_text(
+        await session.call_tool("functions_get_variables", arguments={"address": func["address"]}),
+        "functions_get_variables")
+    assert not variables.startswith("Error:"), f"functions_get_variables failed: {variables}"
+    assert variables.startswith("Variables for "), \
+        f"functions_get_variables returned unexpected text: {variables}"
+
+    callgraph = tool_text(
+        await session.call_tool("analysis_get_callgraph", arguments={"address": func["address"]}),
+        "analysis_get_callgraph")
+    assert not callgraph.startswith("Error:"), f"analysis_get_callgraph failed: {callgraph}"
+
+    ui_address = tool_text(await session.call_tool("ui_get_current_address"),
+                            "ui_get_current_address")
+    assert not ui_address.startswith("Error:"), f"ui_get_current_address failed: {ui_address}"
+    assert field_value(ui_address, "address"), \
+        f"ui_get_current_address returned no address: {ui_address}"
+
+
+async def check_function_rename(session, func):
+    """Renaming a function has to take effect and has to be reverted."""
+    original = func["name"]
+    renamed = f"{original}_mcp_test"
+
+    async def action():
+        result = tool_text(
+            await session.call_tool("functions_rename",
+                                    arguments={"old_name": original, "new_name": renamed}),
+            "functions_rename")
+        assert result.strip() == "Done", \
+            f"functions_rename returned unexpected text: {result}"
+
+        got = tool_text(await session.call_tool("functions_get", arguments={"name": renamed}),
+                        "functions_get(renamed)")
+        assert field_value(got, "Function") == renamed, \
+            f"the rename did not take effect: {got}"
+
+    async def cleanup():
+        probe = await session.call_tool("functions_get", arguments={"name": renamed})
+        probe_text = raw_text(probe)
+        if not probe_text or probe_text.startswith("Error:"):
+            # The rename never happened, there is nothing to revert.
+            return
+        revert = tool_text(
+            await session.call_tool("functions_rename",
+                                    arguments={"old_name": renamed, "new_name": original}),
+            "functions_rename(revert)")
+        assert revert.strip() == "Done", f"reverting the rename failed: {revert}"
+
+        got = tool_text(await session.call_tool("functions_get", arguments={"name": original}),
+                        "functions_get(original)")
+        assert field_value(got, "Function") == original, \
+            f"the rename was not reverted: {got}"
+
+    await run_with_cleanup(action, cleanup)
+
+
+async def check_function_signature(session, func):
+    """Setting a signature has to take effect and has to be reverted."""
+    got = tool_text(
+        await session.call_tool("functions_get", arguments={"address": func["address"]}),
+        "functions_get(signature)")
+    original = field_value(got, "Signature")
+    assert original, f"no signature reported for {func['name']}: {got}"
+
+    leaf = func["name"].split("::")[-1]
+    modified = f"byte {leaf}(uint * mcp_data, short mcp_count, int * mcp_key)"
+
+    async def action():
+        result = tool_text(
+            await session.call_tool("functions_set_signature",
+                                    arguments={"address": func["address"],
+                                              "signature": modified}),
+            "functions_set_signature")
+        assert result.strip() == "Done", \
+            f"functions_set_signature returned unexpected text: {result}"
+
+        verify = tool_text(
+            await session.call_tool("functions_get", arguments={"address": func["address"]}),
+            "functions_get(signature after set)")
+        assert field_value(verify, "Signature") == modified, \
+            f"the signature was not applied: {verify}"
+
+    async def cleanup():
+        result = tool_text(
+            await session.call_tool("functions_set_signature",
+                                    arguments={"address": func["address"],
+                                              "signature": original}),
+            "functions_set_signature(restore)")
+        assert result.strip() == "Done", f"restoring the signature failed: {result}"
+
+        verify = tool_text(
+            await session.call_tool("functions_get", arguments={"address": func["address"]}),
+            "functions_get(signature after restore)")
+        assert field_value(verify, "Signature") == original, \
+            f"the signature was not restored: {verify}"
+
+    await run_with_cleanup(action, cleanup)
+
+
+async def check_comments(session, func):
+    """A plate comment has to be stored, read back and restored."""
+    address = func["address"]
+    state = {}
+
+    async def action():
+        read = tool_text(
+            await session.call_tool("comments_get",
+                                    arguments={"address": address, "comment_type": "plate"}),
+            "comments_get")
+        assert not read.startswith("Error:"), f"comments_get failed: {read}"
+        state["original"] = field_value(read, "comment") or ""
+
+        comment = f"MCP PLATE COMMENT {os.getpid()}"
+        result = tool_text(
+            await session.call_tool("comments_set",
+                                    arguments={"address": address, "comment": comment,
+                                              "comment_type": "plate"}),
+            "comments_set")
+        assert result.strip() == "Done", f"comments_set returned unexpected text: {result}"
+
+        read_back = tool_text(
+            await session.call_tool("comments_get",
+                                    arguments={"address": address, "comment_type": "plate"}),
+            "comments_get(read-back)")
+        assert field_value(read_back, "comment") == comment, \
+            f"the comment was not stored: {field_value(read_back, 'comment')!r}"
+
+    async def cleanup():
+        result = tool_text(
+            await session.call_tool("comments_set",
+                                    arguments={"address": address,
+                                              "comment": state.get("original", ""),
+                                              "comment_type": "plate"}),
+            "comments_set(restore)")
+        assert result.strip() == "Done", f"restoring the comment failed: {result}"
+
+        read_back = tool_text(
+            await session.call_tool("comments_get",
+                                    arguments={"address": address, "comment_type": "plate"}),
+            "comments_get(restored)")
+        assert field_value(read_back, "comment") == state.get("original", ""), \
+            f"the comment was not restored: {read_back}"
+
+    await run_with_cleanup(action, cleanup)
+
+
+async def check_function_comment(session, func):
+    """The function comment has to be stored and restored."""
+    address = func["address"]
+    try:
+        original = http_json(f"/functions/{address}").get("result", {}).get("comment") or ""
+    except (requests.exceptions.RequestException, ValueError):
+        original = ""
+
+    comment = f"MCP FUNCTION COMMENT {os.getpid()}"
+
+    async def action():
+        result = tool_text(
+            await session.call_tool("functions_set_comment",
+                                    arguments={"address": address, "comment": comment}),
+            "functions_set_comment")
+        assert result.strip() == "Done", \
+            f"functions_set_comment returned unexpected text: {result}"
+
+        stored = http_json(f"/functions/{address}").get("result", {}).get("comment")
+        assert stored == comment, f"the function comment was not stored: {stored!r}"
+
+    async def cleanup():
+        result = tool_text(
+            await session.call_tool("functions_set_comment",
+                                    arguments={"address": address, "comment": original}),
+            "functions_set_comment(restore)")
+        assert result.strip() == "Done", f"restoring the function comment failed: {result}"
+
+        stored = http_json(f"/functions/{address}").get("result", {}).get("comment") or ""
+        assert stored == original, \
+            f"the function comment was not restored: {stored!r} != {original!r}"
+
+    await run_with_cleanup(action, cleanup)
+
+
+async def check_data_operations(session, item):
+    """The data tools have to work and every mutation has to be reverted."""
+    address = item["address"]
+    original_name = item["label"]
+    original_type = item["dataType"]
+    test_name = f"MCP_TEST_DATA_{os.getpid()}"
+
+    async def action():
+        created = tool_text(
+            await session.call_tool("data_create",
+                                    arguments={"address": address, "data_type": "byte"}),
+            "data_create")
+        assert created.strip() == "Done", f"data_create returned unexpected text: {created}"
+
+        renamed = tool_text(
+            await session.call_tool("data_rename",
+                                    arguments={"address": address, "name": test_name}),
+            "data_rename")
+        assert renamed.strip() == "Done", f"data_rename returned unexpected text: {renamed}"
+
+        stored = http_json(f"/data/{address}").get("result", {})
+        assert stored.get("label") == test_name, \
+            f"the data item was not renamed: {stored.get('label')!r}"
+
+        retyped = tool_text(
+            await session.call_tool("data_set_type",
+                                    arguments={"address": address, "data_type": "byte"}),
+            "data_set_type")
+        assert retyped.strip() == "Done", f"data_set_type returned unexpected text: {retyped}"
+
+        stored = http_json(f"/data/{address}").get("result", {})
+        assert stored.get("dataType") == "byte", \
+            f"the data item was not retyped: {stored.get('dataType')!r}"
+
+        read = tool_text(
+            await session.call_tool("memory_read",
+                                    arguments={"address": address, "length": 4}),
+            "memory_read")
+        assert read.startswith(f"Memory at {address}"), \
+            f"memory_read returned unexpected text: {read}"
+
+    async def cleanup():
+        if original_type:
+            restored = tool_text(
+                await session.call_tool("data_set_type",
+                                        arguments={"address": address,
+                                                  "data_type": original_type}),
+                "data_set_type(restore)")
+            assert restored.strip() == "Done", f"restoring the data type failed: {restored}"
+        if original_name:
+            restored = tool_text(
+                await session.call_tool("data_rename",
+                                        arguments={"address": address, "name": original_name}),
+                "data_rename(restore)")
+            assert restored.strip() == "Done", f"restoring the data name failed: {restored}"
+
+    await run_with_cleanup(action, cleanup)
+
+
+async def check_negative_cases(session):
+    """Invalid input has to be rejected, not silently accepted."""
+    bad_rename = error_text(
+        await session.call_tool("functions_rename",
+                                arguments={"old_name": "nonexistent_function_mcp",
+                                          "new_name": "should_fail"}),
+        "functions_rename(bad name)")
+    logger.info(f"functions_rename rejected the bad name: {bad_rename}")
+
+    bad_get = error_text(
+        await session.call_tool("functions_get",
+                                arguments={"name": "nonexistent_function_mcp"}),
+        "functions_get(bad name)")
+    logger.info(f"functions_get rejected the bad name: {bad_get}")
+
+    bad_comment = error_text(
+        await session.call_tool("comments_set",
+                                arguments={"address": "0xinvalid", "comment": "should fail",
+                                          "comment_type": "plate"}),
+        "comments_set(bad address)")
+    logger.info(f"comments_set rejected the bad address: {bad_comment}")
+
+
+async def run_suite():
+    """Run every check of this suite against a live Ghidra instance."""
+    runner = CheckRunner("MCP bridge tests")
+
     server_parameters = StdioServerParameters(
         command=sys.executable,
-        args=["bridge_mcp_hydra.py"],
+        args=[BRIDGE_SCRIPT],
+        env=bridge_env(),
+        cwd=os.path.dirname(BRIDGE_SCRIPT),
     )
-    
-    # Connect to the bridge
-    logger.info("Connecting to bridge...")
-    async with stdio_client(server_parameters) as (read_stream, write_stream):
-        # Create a session
-        logger.info("Creating session...")
-        async with ClientSession(read_stream, write_stream) as session:
-            # Initialize the session
-            logger.info("Initializing session...")
-            init_result = await session.initialize()
-            logger.info(f"Initialization result: {init_result}")
 
-            # List tools
-            logger.info("Listing tools...")
-            tools_result = await session.list_tools()
-            # logger.info(f"Tools result: {tools_result}") # Optional: uncomment for verbose tool listing
+    logger.info("Connecting to the bridge...")
+    with anyio.fail_after(SESSION_TIMEOUT_SECONDS):
+        async with stdio_client(server_parameters) as (read_stream, write_stream):
+            async with ClientSession(
+                read_stream, write_stream,
+                read_timeout_seconds=timedelta(seconds=RPC_TIMEOUT_SECONDS),
+            ) as session:
+                logger.info("Initializing the session...")
+                await session.initialize()
 
-            # Call the instances_discover tool
-            logger.info("Calling instances_discover tool...")
-            discover_instances_result = await session.call_tool("instances_discover")
-            logger.info(f"Discover instances result: {discover_instances_result}")
+                await runner.run("tool catalog", check_tool_catalog, session)
+                await runner.run("instances", check_instances, session)
 
-            # Call the instances_list tool
-            logger.info("Calling instances_list tool...")
-            list_instances_result = await session.call_tool("instances_list")
-            logger.info(f"List instances result: {list_instances_result}")
-
-            # Set the current instance to use for subsequent calls
-            logger.info(f"Setting current instance to port {GHYDRAMCP_TEST_PORT}...")
-            use_instance_result = await session.call_tool("instances_use", arguments={"port": GHYDRAMCP_TEST_PORT})
-            logger.info(f"Use instance result: {use_instance_result}")
-
-            # Call the functions_list tool (no port needed now)
-            logger.info("Calling functions_list tool...")
-            list_functions_result = await session.call_tool(
-                "functions_list",
-                arguments={"offset": 0, "limit": 5} # No port needed
-            )
-            logger.info(f"List functions result: {list_functions_result}")
-
-            # Test the current instance endpoint
-            logger.info("Calling instances_current tool...")
-            current_program_result = await session.call_tool("instances_current") # No args needed
-            logger.info(f"Current instance result: {current_program_result}")
-            # Add assertion for current instance result structure if needed
-            current_data = json.loads(current_program_result.content[0].text)
-            assert "port" in current_data, "Missing port in instances_current result"
-            assert "program_name" in current_data, "Missing program_name in instances_current result"
-
-            # Test mutating operations by changing and reverting
-            logger.info("Testing mutating operations...")
-
-            try:
-                # Get a known function to test with from functions_list result
-                list_funcs = await session.call_tool(
-                    "functions_list",
-                    arguments={"offset": 0, "limit": 5} # No port needed
-                )
-
-                if not list_funcs or not list_funcs.content:
-                    logger.warning("No functions found via functions_list - skipping mutating tests")
-                    return
-
-                # Parse the JSON response from functions_list using helper
-                try:
-                    list_funcs_data = await assert_standard_mcp_success_response(list_funcs.content, expected_result_type=list)
-                    func_list = list_funcs_data.get("result", [])
-                    if not func_list:
-                        logger.warning("No functions in functions_list result - skipping mutating tests")
-                        return
-
-                    # Get first function's name and address
-                    # Ensure the item is a dictionary before accessing keys
-                    first_func = func_list[0]
-                    if not isinstance(first_func, dict):
-                        logger.warning(f"First item in functions_list is not a dict: {first_func} - skipping mutating tests")
-                        return
-                        
-                    func_name = first_func.get("name", "")
-                    func_address = first_func.get("address", "")
-
-                    if not func_name or not func_address:
-                        logger.warning("No function name/address found in functions_list result - skipping mutating tests")
-                        return
-                except (AssertionError, IndexError, TypeError) as e:
-                     logger.warning(f"Error processing functions_list data: {e} - skipping mutating tests")
-                     return
-
-                # Test function renaming using functions_rename
-                original_name = func_name
-                test_name = f"{func_name}_test_mcp" # Make name slightly more unique
-
-                # Test successful rename operations using functions_rename (no port needed)
-                rename_args = {"old_name": original_name, "new_name": test_name} # Use old_name instead of name
-                logger.info(f"Calling functions_rename with args: {rename_args}")
-                rename_result = await session.call_tool("functions_rename", arguments=rename_args)
-                rename_data = json.loads(rename_result.content[0].text) # Parse simple response
-                assert rename_data.get("success") is True, f"Rename failed: {rename_data}"
-                logger.info(f"Rename result: {rename_result}")
-
-                # Verify rename by getting the function using functions_get (no port needed)
-                renamed_func = await session.call_tool("functions_get", arguments={"name": test_name})
-                renamed_data = await assert_standard_mcp_success_response(renamed_func.content, expected_result_type=dict)
-                assert renamed_data.get("result", {}).get("name") == test_name, f"Renamed function has wrong name: {renamed_data}"
-                logger.info(f"Renamed function result: {renamed_func}")
-
-                # Rename back to original using functions_rename (no port needed)
-                revert_args = {"old_name": test_name, "new_name": original_name} # Use old_name
-                logger.info(f"Calling functions_rename with args: {revert_args}")
-                revert_result = await session.call_tool("functions_rename", arguments=revert_args)
-                revert_data = json.loads(revert_result.content[0].text) # Parse simple response
-                assert revert_data.get("success") is True, f"Revert rename failed: {revert_data}"
-                logger.info(f"Revert rename result: {revert_result}")
-
-                # Verify revert by getting the function using functions_get (no port needed)
-                original_func = await session.call_tool("functions_get", arguments={"name": original_name})
-                original_data = await assert_standard_mcp_success_response(original_func.content, expected_result_type=dict)
-                assert original_data.get("result", {}).get("name") == original_name, f"Original function has wrong name: {original_data}"
-                logger.info(f"Original function result: {original_func}")
-
-                # Test functions_get with address parameter (no port needed)
-                logger.info(f"Calling functions_get with address: {func_address}")
-                get_by_addr_result = await session.call_tool("functions_get", arguments={"address": func_address})
-                get_by_addr_data = await assert_standard_mcp_success_response(get_by_addr_result.content, expected_result_type=dict)
-                result_data = get_by_addr_data.get("result", {})
-                assert "name" in result_data, "Missing name field in functions_get result"
-                assert "address" in result_data, "Missing address field in functions_get result"
-                assert "signature" in result_data, "Missing signature field in functions_get result"
-                assert result_data.get("name") == original_name, f"Wrong name in functions_get: {result_data.get('name')}"
-                logger.info(f"Get function by address result: {get_by_addr_result}")
-
-                # Test functions_decompile (no port needed)
-                logger.info(f"Calling functions_decompile with address: {func_address}")
-                decompile_result = await session.call_tool("functions_decompile", arguments={"address": func_address})
-                decompile_data = await assert_standard_mcp_success_response(decompile_result.content, expected_result_type=dict)
-
-                # Check for decompiled code (bridge adds 'decompiled_code' field)
-                assert "decompiled_code" in decompile_data, f"Decompile result missing decompiled_code field: {decompile_data}"
-                assert isinstance(decompile_data["decompiled_code"], str), "decompiled_code should be a string"
-                logger.info(f"Decompile function result: {decompile_result}")
-
-                # Test functions_disassemble (no port needed)
-                logger.info(f"Calling functions_disassemble with address: {func_address}")
-                disassemble_result = await session.call_tool("functions_disassemble", arguments={"address": func_address})
-                disassemble_data = json.loads(disassemble_result.content[0].text)
-                assert disassemble_data.get("success") is True, f"Disassemble failed: {disassemble_data}"
-
-                # Check for disassembly text (bridge adds 'disassembly_text' field)
-                assert "result" in disassemble_data and isinstance(disassemble_data["result"], dict), "Disassembly result missing 'result' object"
-                result = disassemble_data["result"]
-                assert "disassembly_text" in result, f"Disassembly result missing disassembly_text field: {disassemble_data}"
-                assert isinstance(result["disassembly_text"], str), "disassembly_text should be a string"
-
-                # Check additional function info if present
-                if "name" in result:
-                    assert isinstance(result["name"], str), "function name should be a string"
-                if "address" in result:
-                    assert isinstance(result["address"], str), "function address should be a string"
-
-                logger.info(f"Disassemble function result: {disassemble_result}")
-
-                # Test functions_get_variables (no port needed)
-                logger.info("Calling functions_get_variables tool...")
-                function_vars_result = await session.call_tool("functions_get_variables", arguments={"address": func_address})
-                try:
-                    vars_data = await assert_standard_mcp_success_response(function_vars_result.content, expected_result_type=dict)
-                    if "result" in vars_data and isinstance(vars_data["result"], dict) and "variables" in vars_data["result"]:
-                        variables_list = vars_data["result"]["variables"]
-                        if variables_list and len(variables_list) > 0:
-                            for var in variables_list:
-                                assert "name" in var, f"Variable missing name: {var}"
-                                # Check for 'type' field instead of 'dataType' based on recent bridge changes/output
-                                assert "type" in var, f"Variable missing type: {var}"
-                        logger.info(f"Function variables result: {function_vars_result}")
-                    else:
-                        logger.info("Function variables available but no variables found in function.")
-                except (AssertionError, KeyError) as e:
-                    # Correct the warning message to reflect the actual check
-                    logger.warning(f"Could not validate function variables (expected 'name' and 'type' fields): {e}")
-
-                # Test comment operations using comments_set and functions_set_comment
-                test_comment_plate = "Test plate comment from MCP client"
-                comment_args_plate = {"address": func_address, "comment": test_comment_plate, "comment_type": "plate"}
-                logger.info(f"Calling comments_set (plate) with args: {comment_args_plate}")
-                comment_result_plate = await session.call_tool("comments_set", arguments=comment_args_plate)
-                comment_data_plate = json.loads(comment_result_plate.content[0].text)
-                assert comment_data_plate.get("success") is True, f"Add plate comment failed: {comment_data_plate}"
-                logger.info(f"Add plate comment result: {comment_result_plate}")
-
-                # Remove plate comment
-                remove_comment_args_plate = {"address": func_address, "comment": "", "comment_type": "plate"}
-                logger.info(f"Calling comments_set (remove plate) with args: {remove_comment_args_plate}")
-                remove_comment_result_plate = await session.call_tool("comments_set", arguments=remove_comment_args_plate)
-                remove_data_plate = json.loads(remove_comment_result_plate.content[0].text)
-                assert remove_data_plate.get("success") is True, f"Remove plate comment failed: {remove_data_plate}"
-                logger.info(f"Remove plate comment result: {remove_comment_result_plate}")
-
-                # Test function comment using functions_set_comment
-                test_comment_func = "Test function comment from MCP client"
-                func_comment_args = {"address": func_address, "comment": test_comment_func}
-                logger.info(f"Calling functions_set_comment with args: {func_comment_args}")
-                func_comment_result = await session.call_tool("functions_set_comment", arguments=func_comment_args)
-                func_comment_data = json.loads(func_comment_result.content[0].text)
-                assert func_comment_data.get("success") is True, f"Add function comment failed: {func_comment_data}"
-                logger.info(f"Add function comment result: {func_comment_result}")
-
-                # Remove function comment
-                remove_func_comment_args = {"address": func_address, "comment": ""}
-                logger.info(f"Calling functions_set_comment (remove) with args: {remove_func_comment_args}")
-                remove_func_comment_result = await session.call_tool("functions_set_comment", arguments=remove_func_comment_args)
-                remove_func_data = json.loads(remove_func_comment_result.content[0].text)
-                assert remove_func_data.get("success") is True, f"Remove function comment failed: {remove_func_data}"
-                logger.info(f"Remove function comment result: {remove_func_comment_result}")
-
-                # Test expected failure cases
-                # Try to rename non-existent function using functions_rename
-                bad_rename_args = {"old_name": "nonexistent_function_mcp", "new_name": "should_fail"}
-                logger.info(f"Calling functions_rename with args: {bad_rename_args}")
-                try:
-                    bad_rename_result = await session.call_tool("functions_rename", arguments=bad_rename_args)
-                    logger.info(f"Bad rename result: {bad_rename_result}") # Log the response
-                    bad_rename_data = json.loads(bad_rename_result.content[0].text)
-                    assert bad_rename_data.get("success") is False, f"Renaming non-existent function should fail, but got: {bad_rename_data}"
-                except Exception as e:
-                    # It's also acceptable if the tool call itself fails, as long as it doesn't succeed
-                    logger.info(f"Expected failure: functions_rename properly rejected bad parameters: {e}")
-
-                # Try to get non-existent function using functions_get
-                bad_get_result = await session.call_tool(
-                    "functions_get",
-                    arguments={"name": "nonexistent_function_mcp"}
-                )
-                logger.info(f"Bad get result: {bad_get_result}") # Log the response
-                bad_get_data = json.loads(bad_get_result.content[0].text)
-                assert bad_get_data.get("success") is False, f"Getting non-existent function should fail, but got: {bad_get_data}"
-
-                # Try to comment on invalid address using comments_set and assert failure
-                bad_comment_args = {"address": "0xinvalid", "comment": "should fail", "comment_type": "plate"}
-                logger.info(f"Calling comments_set with invalid args: {bad_comment_args}")
-                try:
-                    bad_comment_result = await session.call_tool("comments_set", arguments=bad_comment_args)
-                    bad_comment_data = json.loads(bad_comment_result.content[0].text)
-                    assert bad_comment_data.get("success") is False, "Commenting on invalid address should fail"
-                    logger.info(f"Expected failure: comments_set properly rejected bad address: {bad_comment_data}")
-                except Exception as e:
-                     # It's also acceptable if the tool call itself fails
-                    logger.info(f"Expected failure: comments_set properly rejected bad address via exception: {e}")
-
-
-                # Test ui_get_current_address (no port needed)
-                logger.info("Calling ui_get_current_address tool...")
-                current_addr_result = await session.call_tool("ui_get_current_address")
-                current_addr_data = await assert_standard_mcp_success_response(current_addr_result.content, expected_result_type=dict)
-                assert "address" in current_addr_data.get("result", {}), "Missing address in ui_get_current_address result"
-                assert isinstance(current_addr_data.get("result", {}).get("address", ""), str), "Address should be a string"
-                logger.info(f"Get current address result: {current_addr_result}")
-
-                # Test ui_get_current_function (no port needed)
-                logger.info("Calling ui_get_current_function tool...")
-                current_func_result = await session.call_tool("ui_get_current_function")
-                current_func_data = await assert_standard_mcp_success_response(current_func_result.content, expected_result_type=dict)
-                result_data = current_func_data.get("result", {})
-                # Check if function exists at current location, might be null
-                if result_data:
-                    assert "name" in result_data, "Missing name in ui_get_current_function result"
-                    assert "address" in result_data, "Missing address in ui_get_current_function result"
-                    assert "signature" in result_data, "Missing signature in ui_get_current_function result"
+                func = find_function()
+                if func is None:
+                    logger.warning("No function available in the program")
                 else:
-                    logger.info("No function found at current UI location.")
-                logger.info(f"Get current function result: {current_func_result}")
+                    logger.info(f"Using function {func['name']} at {func['address']}")
+                    await runner.run("function reads", check_functions_read, session, func)
+                    await runner.run("function rename", check_function_rename, session, func)
+                    await runner.run("function signature", check_function_signature, session, func)
+                    await runner.run("comments", check_comments, session, func)
+                    await runner.run("function comment", check_function_comment, session, func)
 
-                # Test memory_read functionality (no port needed)
-                logger.info(f"Calling memory_read with address: {func_address}")
-                read_memory_result = await session.call_tool("memory_read", arguments={"address": func_address, "length": 16})
-                read_memory_data = json.loads(read_memory_result.content[0].text)
-                assert read_memory_data.get("success") is True, f"Read memory failed: {read_memory_data}"
-                # Bridge simplification puts data directly in response
-                assert "hexBytes" in read_memory_data, "Missing hexBytes in memory_read result"
-                assert "rawBytes" in read_memory_data, "Missing rawBytes in memory_read result"
-                assert read_memory_data.get("address") == func_address, f"Wrong address in memory_read result: {read_memory_data.get('address')}"
-                logger.info(f"Read memory result: {read_memory_result}")
+                item = find_data_item()
+                if item is None:
+                    logger.warning("No defined data item available in the program")
+                else:
+                    logger.info(f"Using data item at {item['address']} ({item['dataType']})")
+                    await runner.run("data operations", check_data_operations, session, item)
 
-                # Test data operations (create, rename, change type, delete) using namespaced tools
-                logger.info("Testing data operations...")
-                # Use the specific address provided by the user
-                data_address = "0x20000fa0"
-                logger.info(f"Using address {data_address} for data operations test.")
+                await runner.run("negative cases", check_negative_cases, session)
 
-                # Wrap the entire data operations block to prevent failures from halting tests
-                if data_address:
-                    logger.info("--- Starting Data Operations Test Block ---")
-                    try:
-                        original_data_type = "undefined" # Placeholder, might not exist initially
+    return runner
 
-                        # First create test data using data_create (no port needed)
-                        create_data_args = {"address": data_address, "data_type": "uint32_t"}
-                        logger.info(f"Calling data_create with args: {create_data_args}")
-                        create_data_result = await session.call_tool("data_create", arguments=create_data_args)
-                        create_data_response = json.loads(create_data_result.content[0].text)
-                        assert create_data_response.get("success") is True, f"Create data failed: {create_data_response}"
-                        logger.info(f"Create data result: {create_data_result}")
-                        original_data_type = "uint32_t" # Update original type
-
-                        # Test Case 1: Data rename operation using data_rename (no port needed)
-                        test_data_name = f"test_data_{data_address.replace('0x', '')}" # Unique name
-                        rename_data_args = {"address": data_address, "name": test_data_name}
-                        logger.info(f"Calling data_rename with args: {rename_data_args}")
-                        rename_data_result = await session.call_tool("data_rename", arguments=rename_data_args)
-                        rename_data_response = json.loads(rename_data_result.content[0].text)
-                        assert rename_data_response.get("success") is True, f"Rename data failed: {rename_data_response}"
-                        logger.info(f"Rename data result: {rename_data_result}")
-
-                        # Verify the name was changed (check the result field)
-                        # Note: rename_data response might not contain the full updated object, skip verification for now
-                        # if rename_data_response.get("result", {}).get("name") != test_data_name:
-                        #     logger.warning(f"Rename operation didn't set the expected name. Got: {rename_data_response.get('result', {}).get('name')}")
-
-                        # Test Case 2: Data type change operation using data_set_type (no port needed)
-                        change_type_args = {"address": data_address, "data_type": "int"}
-                        logger.info(f"Calling data_set_type with args: {change_type_args}")
-                        change_type_result = await session.call_tool("data_set_type", arguments=change_type_args)
-                        change_type_response = json.loads(change_type_result.content[0].text)
-                        assert change_type_response.get("success") is True, f"Change data type failed: {change_type_response}"
-                        logger.info(f"Change data type result: {change_type_result}")
-
-                        # Verify the type was changed but name was preserved
-                        result = change_type_response.get("result", {})
-                        # Check the 'dataType' field from the response
-                        if result.get("dataType") != "int":
-                            logger.warning(f"Type change operation didn't set the expected type. Got: {result.get('dataType')}")
-                        if result.get("name") != test_data_name:
-                            logger.warning(f"Type change operation didn't preserve the name. Expected: {test_data_name}, Got: {result.get('name')}")
-
-                        # REMOVED: Test Case 3 (Combined update) as update_data tool no longer exists
-
-                        # Clean up by deleting the created data using data_delete
-                        delete_data_args = {"address": data_address}
-                        logger.info(f"Deleting data with args: {delete_data_args}")
-                        delete_data_result = await session.call_tool("data_delete", arguments=delete_data_args)
-                        delete_data_response = json.loads(delete_data_result.content[0].text)
-                        assert delete_data_response.get("success") is True, f"Delete data failed: {delete_data_response}"
-                        logger.info(f"Delete data result: {delete_data_result}")
-
-                    except Exception as e:
-                        logger.warning(f"Error testing data operations: {e} - This is not critical. Attempting cleanup.")
-                        # Attempt cleanup even if tests failed mid-way
-                        if data_address: # Only attempt cleanup if address was valid
-                            try:
-                                delete_data_args = {"address": data_address}
-                                await session.call_tool("data_delete", arguments=delete_data_args)
-                                logger.info("Data cleanup attempted.")
-                            except Exception as cleanup_e:
-                                logger.error(f"Data cleanup failed: {cleanup_e}")
-                    logger.info("--- Finished Data Operations Test Block ---")
-
-
-                # Test callgraph functionality using analysis_get_callgraph with both address and name parameters
-                if func_address and func_name:
-                    logger.info("Testing analysis_get_callgraph with address and name parameters")
-                    
-                    # Test with address parameter
-                    try:
-                        logger.info(f"Calling analysis_get_callgraph with address: {func_address}")
-                        callgraph_by_address = await session.call_tool("analysis_get_callgraph", arguments={"address": func_address})
-                        callgraph_address_data = json.loads(callgraph_by_address.content[0].text)
-                        if callgraph_address_data.get("success"):
-                            assert "result" in callgraph_address_data, "Missing result in analysis_get_callgraph(address) response"
-                            logger.info("Get callgraph by address: successful")
-                        else:
-                            # Log failure as warning, don't fail the test
-                            logger.warning(f"Get callgraph by address failed: {callgraph_address_data.get('error', {}).get('message', 'Unknown error')}")
-                    except Exception as e:
-                        logger.warning(f"Error during callgraph by address test: {e} - This is not critical")
-                    
-                    # Test with name parameter
-                    try:
-                        logger.info(f"Calling analysis_get_callgraph with name: {func_name}")
-                        callgraph_by_name = await session.call_tool("analysis_get_callgraph", arguments={"name": func_name})
-                        callgraph_name_data = json.loads(callgraph_by_name.content[0].text)
-                        if callgraph_name_data.get("success"):
-                            assert "result" in callgraph_name_data, "Missing result in analysis_get_callgraph(name) response"
-                            logger.info("Get callgraph by name: successful")
-                        else:
-                            # Log failure as warning, don't fail the test
-                            logger.warning(f"Get callgraph by name failed: {callgraph_name_data.get('error', {}).get('message', 'Unknown error')}")
-                    except Exception as e:
-                        logger.warning(f"Error during callgraph by name test: {e} - This is not critical")
-
-                # Test function signature operations using functions_set_signature
-                logger.info("Testing function signature operations...")
-                try:
-                    # Get current signature using functions_get
-                    get_func_for_sig = await session.call_tool("functions_get", arguments={"address": func_address})
-                    get_func_for_sig_data = await assert_standard_mcp_success_response(get_func_for_sig.content, expected_result_type=dict)
-                    original_signature = get_func_for_sig_data.get("result", {}).get("signature", "")
-
-                    if not original_signature:
-                        logger.warning("Could not get original signature - skipping signature test")
-                    else:
-                        # Create test signature by changing types to ensure it's actually different
-                        # Using 'uint' instead of 'unsigned int' to match Ghidra's normalized type naming
-                        modified_signature = f"byte {func_name}(uint * mcp_data, short mcp_count, int * mcp_key)"
-                        logger.info(f"Original signature: {original_signature}")
-                        logger.info(f"Setting function signature to: {modified_signature}")
-
-                        # Set new signature using functions_set_signature (no port needed)
-                        set_sig_result = await session.call_tool("functions_set_signature",
-                                                             arguments={"address": func_address,
-                                                                        "signature": modified_signature})
-                        set_sig_data = json.loads(set_sig_result.content[0].text)
-                        assert set_sig_data.get("success") is True, f"Set signature failed: {set_sig_data}"
-                        logger.info(f"Set signature result: {set_sig_result}")
-
-                        # Verify the change using functions_get
-                        verify_sig_result = await session.call_tool("functions_get", arguments={"address": func_address})
-                        verify_sig_data = await assert_standard_mcp_success_response(verify_sig_result.content, expected_result_type=dict)
-                        new_signature = verify_sig_data.get("result", {}).get("signature", "")
-                        # Strict check for the exact signature string, stripping whitespace
-                        assert new_signature.strip() == modified_signature.strip(), f"Signature not properly updated. Expected '{modified_signature}', got '{new_signature}'"
-                        logger.info(f"Updated signature: {new_signature}")
-
-                        # Restore original signature using functions_set_signature
-                        logger.info(f"Restoring original signature: {original_signature}")
-                        restore_sig_result = await session.call_tool("functions_set_signature",
-                                                                 arguments={"address": func_address,
-                                                                            "signature": original_signature})
-                        restore_sig_data = json.loads(restore_sig_result.content[0].text)
-                        assert restore_sig_data.get("success") is True, f"Restore signature failed: {restore_sig_data}"
-                        logger.info(f"Restore signature result: {restore_sig_result}")
-
-                        # Verify restoration using functions_get
-                        final_func_result = await session.call_tool("functions_get", arguments={"address": func_address})
-                        final_func_data = await assert_standard_mcp_success_response(final_func_result.content, expected_result_type=dict)
-                        final_signature = final_func_data.get("result", {}).get("signature", "")
-                        assert final_signature.strip() == original_signature.strip(), f"Signature not properly restored. Expected '{original_signature}', got '{final_signature}'"
-                        logger.info(f"Restored signature: {final_signature}")
-                except Exception as e:
-                    logger.warning(f"Error in signature test: {e} - This is not critical")
-
-            except Exception as e:
-                logger.error(f"Error testing mutating operations: {e}", exc_info=True)
-                raise
 
 def main():
-    """Main entry point"""
+    """Main entry point."""
+    if not server_available():
+        print(f"SKIPPED: no Ghidra instance answering on {BASE_URL}", file=sys.stderr)
+        logger.info("No Ghidra instance reachable - nothing to verify.")
+        return EXIT_SKIPPED
+
     try:
-        anyio.run(test_bridge)
+        runner = anyio.run(run_suite)
     except Exception as e:
         logger.error(f"Error: {e}")
-        sys.exit(1)
+        print(f"FAILED: the bridge session failed: {e}", file=sys.stderr)
+        return EXIT_FAILED
+
+    return runner.report()
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

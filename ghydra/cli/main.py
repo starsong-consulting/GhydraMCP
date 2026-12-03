@@ -1,6 +1,5 @@
 """Main CLI entry point for ghydra command."""
 
-import sys
 import click
 
 from .. import __version__
@@ -40,7 +39,15 @@ def cli(ctx, host, port, output_json, no_color, verbose):
     \b
     Configuration:
         Configuration file: ~/.ghydra/config.json
-        Environment variables: GHYDRA_HOST, GHYDRA_PORT
+        Environment variables: GHYDRA_HOST, GHYDRA_PORT, GHYDRA_TIMEOUT,
+        GHYDRA_AUTH_TOKEN
+
+    Authentication:
+        When the plugin runs with GHYDRA_AUTH_TOKEN set, every request must carry
+        "Authorization: Bearer <token>". The CLI sends that header automatically:
+        the token is taken from the GHYDRA_AUTH_TOKEN environment variable, or from
+        the "auth_token" key of ~/.ghydra/config.json (the environment variable
+        wins). Run 'ghydra doctor' to see whether the plugin requires a token.
 
     For more information, visit: https://github.com/starsong-consulting/GhydraMCP
     """
@@ -102,6 +109,11 @@ from . import (
     namespaces,
     variables,
     datatypes,
+    program,
+    programs,
+    batch,
+    doctor,
+    search,
 )
 
 cli.add_command(instances.instances)
@@ -122,6 +134,11 @@ cli.add_command(segments.segments)
 cli.add_command(namespaces.namespaces)
 cli.add_command(variables.variables)
 cli.add_command(datatypes.datatypes)
+cli.add_command(program.program)
+cli.add_command(programs.programs)
+cli.add_command(batch.batch)
+cli.add_command(doctor.doctor)
+cli.add_command(search.search)
 
 
 @cli.command('version')

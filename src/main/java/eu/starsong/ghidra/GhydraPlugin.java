@@ -94,6 +94,8 @@ public class GhydraPlugin extends Plugin implements ApplicationLevelPlugin {
                 new ClassResource(),
                 new NamespaceResource(),
                 new ProjectResource(),
+                new SearchResource(),
+                new BatchResource(),
                 new UiResource(),
                 new ScriptResource(),
                 new DevResource(port)
@@ -107,7 +109,20 @@ public class GhydraPlugin extends Plugin implements ApplicationLevelPlugin {
             // Deregister so clients don't discover a registered-but-dead instance,
             // and so the port frees up for a later retry.
             activeInstances.remove(port);
-            server = null;
+            if (server != null) {
+                // A partially started Javalin/Jetty keeps its threads and can keep the port
+                // bound; stopping it before dropping the reference avoids leaking both.
+                try {
+                    server.stop();
+                } catch (Exception stopError) {
+                    Msg.warn(this, "Error stopping partially started HTTP server on port " + port, stopError);
+                }
+                server = null;
+            }
+            if (decompilerService != null) {
+                decompilerService.dispose();
+                decompilerService = null;
+            }
             Msg.error(this, "Failed to start HTTP server on port " + port + "; instance deregistered", e);
             System.err.println("[GhydraMCP] Failed to start HTTP server: " + e.getMessage());
         }

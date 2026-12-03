@@ -63,18 +63,22 @@ public class XrefService {
      */
     public List<XrefDto> getReferences(Program program, String toAddr, String fromAddr, String refType, int limit) {
         List<XrefDto> results = new ArrayList<>();
+        boolean hasTo = toAddr != null && !toAddr.isEmpty();
+        boolean hasFrom = fromAddr != null && !fromAddr.isEmpty();
 
-        if (toAddr != null && !toAddr.isEmpty()) {
+        if (hasTo) {
             results.addAll(getReferencesTo(program, toAddr));
         }
 
-        if (fromAddr != null && !fromAddr.isEmpty()) {
+        if (hasFrom) {
             List<XrefDto> fromRefs = getReferencesFrom(program, fromAddr);
-            if (results.isEmpty()) {
-                results.addAll(fromRefs);
-            } else {
-                // Intersect if both filters provided
+            if (hasTo) {
+                // Intersect when both filters are supplied. Deciding on the request rather
+                // than on "results is empty" keeps the to_addr constraint when the
+                // destination simply has no references.
                 results.retainAll(fromRefs);
+            } else {
+                results.addAll(fromRefs);
             }
         }
 
@@ -92,6 +96,74 @@ public class XrefService {
         }
 
         return results;
+    }
+
+    /**
+     * Count the references a query matches WITHOUT building DTOs.
+     *
+     * <p>Counting through {@link #getReferences} would materialise a DTO (and two function
+     * lookups) for every match, turning a cheap page request into a full walk with
+     * allocation. Returns {@code cap + 1} when more than {@code cap} matches exist, so the
+     * caller can flag truncation.
+     */
+    public int countReferences(Program program, String toAddr, String fromAddr, String refType, int cap) {
+        boolean hasTo = toAddr != null && !toAddr.isEmpty();
+        boolean hasFrom = fromAddr != null && !fromAddr.isEmpty();
+        String upperType = (refType != null && !refType.isEmpty()) ? refType.toUpperCase() : null;
+
+        Address to = hasTo ? GhidraUtil.resolveAddress(program, toAddr) : null;
+        if (hasTo && to == null) {
+            throw new IllegalArgumentException("Invalid address: " + toAddr);
+        }
+        Address from = hasFrom ? GhidraUtil.resolveAddress(program, fromAddr) : null;
+        if (hasFrom && from == null) {
+            throw new IllegalArgumentException("Invalid address: " + fromAddr);
+        }
+
+        ReferenceManager refMgr = program.getReferenceManager();
+        final Address toAddress = to;
+        final Address fromAddress = from;
+
+        return GhidraSwing.runRead(() -> {
+            int count = 0;
+            if (hasTo && hasFrom) {
+                // Same intersection as getReferences: references from `from` whose
+                // destination is `to`.
+                for (Reference ref : refMgr.getReferencesFrom(fromAddress)) {
+                    if (!ref.getToAddress().equals(toAddress) || !matchesType(ref, upperType)) {
+                        continue;
+                    }
+                    if (++count > cap) {
+                        return cap + 1;
+                    }
+                }
+            } else if (hasTo) {
+                ReferenceIterator iter = refMgr.getReferencesTo(toAddress);
+                while (iter.hasNext()) {
+                    if (!matchesType(iter.next(), upperType)) {
+                        continue;
+                    }
+                    if (++count > cap) {
+                        return cap + 1;
+                    }
+                }
+            } else if (hasFrom) {
+                for (Reference ref : refMgr.getReferencesFrom(fromAddress)) {
+                    if (!matchesType(ref, upperType)) {
+                        continue;
+                    }
+                    if (++count > cap) {
+                        return cap + 1;
+                    }
+                }
+            }
+            return count;
+        });
+    }
+
+    private boolean matchesType(Reference ref, String upperType) {
+        return upperType == null
+            || ref.getReferenceType().toString().toUpperCase().contains(upperType);
     }
 
     /**

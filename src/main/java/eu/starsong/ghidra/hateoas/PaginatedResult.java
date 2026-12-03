@@ -173,7 +173,12 @@ public class PaginatedResult<T> {
 
     // LONG_OR_DOUBLE: without it, the fromJson(..., Map.class) round trip above
     // turns every integral field into a Double ("size": 1024.0 in the output).
+    // serializeNulls + disableHtmlEscaping mirror GsonMapper, so an item inside a paginated
+    // list serialises exactly like the same DTO from a single-item endpoint (a null "label"
+    // used to be dropped in lists but present as null in single responses).
     private static final Gson GSON = new com.google.gson.GsonBuilder()
         .setObjectToNumberStrategy(com.google.gson.ToNumberPolicy.LONG_OR_DOUBLE)
+        .serializeNulls()
+        .disableHtmlEscaping()
         .create();
 }

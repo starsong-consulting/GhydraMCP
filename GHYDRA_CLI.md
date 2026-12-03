@@ -148,6 +148,73 @@ ghydra functions get-variables --name main
 ghydra functions set-comment --address 0x401000 --comment "Main entry point"
 ```
 
+## New in this version
+
+These commands talk to the endpoints added with the decompile/recompile and QoL work.
+
+### Decompile options
+
+```bash
+# Real decompiler options (the plugin reads them; they used to be silent no-ops)
+ghydra functions decompile --name main --style normalize
+ghydra functions decompile --address 0x401000 --syntax-tree --json
+ghydra functions decompile --address 0x401000 --with-addresses   # line -> address map
+```
+
+### Decompile / recompile
+
+```bash
+ghydra functions pcode --address 0x401000                 # SSA P-code operations
+ghydra functions struct-suggestions --address 0x401000    # candidate struct layouts
+ghydra functions patch --address 0x401000 --assembly "mov eax, 1"            # dry run (default)
+ghydra functions patch --address 0x401000 --assembly "mov eax, 1" --apply    # write + re-create instructions
+ghydra functions snapshot --address 0x401000              # remember the current decompilation
+ghydra functions diff --address 0x401000 --context 3      # diff against the snapshot
+ghydra functions decompile-job --address 0x401000 --wait  # background decompile, polls until done
+ghydra functions job-status --job-id <id>
+ghydra functions job-cancel --job-id <id>
+```
+
+### Search, batch, programs, undo
+
+```bash
+ghydra search --query crypt --kinds functions,symbols --limit 50
+ghydra batch --file ops.json            # many edits in ONE transaction
+ghydra batch --file ops.json --keep-going
+
+ghydra programs list --project MyProj --name-contains .exe
+ghydra programs get --id "MyProj:/sample.bin"
+ghydra project delete-program --program-id current          # 409 unless --force
+
+ghydra program undo-state
+ghydra program undo --steps 2
+ghydra program redo
+```
+
+### Diagnostics and configuration
+
+```bash
+ghydra doctor            # plugin/API version, program loaded, auth required, timeouts, verdict
+ghydra doctor --all      # every discovered instance
+ghydra doctor --all --select   # also save the instance that has a program loaded as the default port
+```
+
+`doctor` also reports the MCP bridge version and fails the target when the plugin API is older
+than the bridge requires; `search` results are ranked (exact name > prefix > substring >
+snippet) with a per-kind cap, so a broad function match cannot hide string, symbol, comment
+and byte hits.
+
+- **Auth token**: when the plugin runs with `GHYDRA_AUTH_TOKEN` (or
+  `-Dghidra.mcp.auth.token`) set, the CLI sends `Authorization: Bearer <token>`. The token is
+  read from the `GHYDRA_AUTH_TOKEN` environment variable or from `auth_token` in
+  `~/.ghydra/config.json`.
+- **Timeouts**: `GHYDRA_TIMEOUT` (default 900 s) and `GHYDRA_DECOMP_TIMEOUT` (default 1200 s).
+  The historical `GHIDRA_TIMEOUT` / `GHIDRA_DECOMP_TIMEOUT` spellings are still accepted.
+
+> The "Remaining Command Groups to Implement" section below is historical: those groups
+> (`memory`, `data`, `structs`, `xrefs`, `analysis`, `ui`, `comments`, `project`) are
+> implemented today.
+
 ## Remaining Command Groups to Implement
 
 The following command groups follow the same pattern as `instances` and `functions`. Here's how to implement them:

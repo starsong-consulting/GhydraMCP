@@ -20,8 +20,23 @@ import unittest
 import requests
 
 DEFAULT_PORT = int(os.getenv("GHYDRAMCP_TEST_PORT") or "8192")
-BASE = os.getenv("GHYDRAMCP_TEST_HOST") or "localhost"
+# 127.0.0.1 instead of "localhost": on Windows "localhost" resolves to two addresses, so
+# every probe to a dead port cost two connect timeouts.
+BASE = os.getenv("GHYDRAMCP_TEST_HOST") or "127.0.0.1"
 URL = f"http://{BASE}:{DEFAULT_PORT}"
+
+# Every request in this file gets a default timeout. Without it a blackholed port (firewall,
+# VPN) blocks for the OS connect timeout, per request, per test.
+_DEFAULT_TIMEOUT = 10
+_original_session_request = requests.Session.request
+
+
+def _session_request_with_timeout(self, method, url, **kwargs):
+    kwargs.setdefault("timeout", _DEFAULT_TIMEOUT)
+    return _original_session_request(self, method, url, **kwargs)
+
+
+requests.Session.request = _session_request_with_timeout
 
 
 def _as_json(r):
@@ -251,7 +266,12 @@ class JavalinPortTests(unittest.TestCase):
 
 def _first_function_address():
     """Helper: grab an arbitrary function address from the running program."""
-    r = requests.get(f"{URL}/functions", params={"limit": 1}, timeout=5)
+    try:
+        r = requests.get(f"{URL}/functions", params={"limit": 1}, timeout=5)
+    except requests.exceptions.RequestException:
+        # The caller skips when this returns None; letting the exception escape turned a
+        # missing Ghidra into an ERROR instead of a skip.
+        return None
     if not r.ok:
         return None
     results = r.json().get("result", [])
@@ -259,7 +279,10 @@ def _first_function_address():
 
 
 def _first_function_name():
-    r = requests.get(f"{URL}/functions", params={"limit": 1}, timeout=5)
+    try:
+        r = requests.get(f"{URL}/functions", params={"limit": 1}, timeout=5)
+    except requests.exceptions.RequestException:
+        return None
     if not r.ok:
         return None
     results = r.json().get("result", [])
@@ -615,17 +638,25 @@ class MutationTests(unittest.TestCase):
         after = requests.get(f"{URL}/data/{addr}")
         self.assertEqual(404, after.status_code)
 
-    def test_data_delete_legacy_alias(self):
-        """POST /data/delete clears data at the body-supplied address."""
+    def test_data_delete_legacy_alias_is_gone(self):
+        """The pre-Javalin POST /data/delete alias no longer exists.
+
+        POST /data/delete now falls through to POST /data/{address} with the literal
+        address "delete", which cannot resolve, so the API answers a controlled 4xx. The
+        old test asserted r.ok and could only pass while the route was still registered.
+        """
         addr = self._find_undefined_address()
         if addr is None:
             self.skipTest("No undefined address found")
 
-        requests.put(f"{URL}/data/{addr}", json={"type": "byte"})
-        r = requests.post(f"{URL}/data/delete", json={"address": addr})
-        self.assertTrue(r.ok, f"POST /data/delete failed: {r.text}")
-        after = requests.get(f"{URL}/data/{addr}")
-        self.assertEqual(404, after.status_code)
+        created = requests.put(f"{URL}/data/{addr}", json={"type": "byte"})
+        self.assertTrue(created.ok, f"PUT /data/{addr} failed: {created.text}")
+        try:
+            r = requests.post(f"{URL}/data/delete", json={"address": addr})
+            self.assertIn(r.status_code, (400, 404, 405),
+                          f"legacy alias answered {r.status_code}: {r.text[:200]}")
+        finally:
+            requests.delete(f"{URL}/data/{addr}")
 
     # --- Function create / rename / delete cycle ---
 

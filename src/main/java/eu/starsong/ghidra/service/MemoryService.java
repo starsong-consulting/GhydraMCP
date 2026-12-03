@@ -152,6 +152,30 @@ public class MemoryService {
     }
 
     /**
+     * Count the instructions that start at an address, without building DTOs.
+     *
+     * <p>Returns {@code cap + 1} when more than {@code cap} instructions exist, so callers
+     * can report a real total and flag truncation instead of publishing the collection
+     * budget as the total.
+     */
+    public int countInstructionsAt(Program program, String addressStr, int cap) {
+        Address address = GhidraUtil.resolveAddress(program, addressStr);
+        if (address == null) {
+            throw new IllegalArgumentException("Invalid address: " + addressStr);
+        }
+        Address finalAddress = address;
+        return GhidraSwing.runRead(() -> {
+            int count = 0;
+            var instrIter = program.getListing().getInstructions(finalAddress, true);
+            while (instrIter.hasNext() && count <= cap) {
+                instrIter.next();
+                count++;
+            }
+            return count;
+        });
+    }
+
+    /**
      * Get a comment at an address of the given type.
      */
     public String getComment(Program program, String addressStr, String commentType) {

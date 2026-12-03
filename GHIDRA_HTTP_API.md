@@ -202,6 +202,13 @@ Returns information about all active GhydraMCP plugin instances.
 }
 ```
 
+> **Note:** `POST /registerInstance` only acknowledges the request; actual registration happens
+> when the plugin on that port inserts itself into the shared registry. `POST /unregisterInstance`
+> answers `404 RESOURCE_NOT_FOUND` for an unknown port and `409 INSTANCE_NOT_UNREGISTERABLE` for a
+> live instance: every entry in that registry is a running plugin of this JVM, and removing one
+> would leave its HTTP server bound but undiscoverable. A client that wants to forget a stale
+> entry must drop it from its own registry.
+
 ## Resource Types
 
 Each Ghidra plugin instance runs in the context of a single program, so all resources are relative to the current program. The program's details are available through the `GET /info` and `GET /program` endpoints.
@@ -334,9 +341,15 @@ Represents functions within the current program. Function names are **fully-qual
 
 - **`GET /functions/{address}/decompile`**: Get decompiled C-like code for the function.
   - Query Parameters:
-    - `?syntax_tree=true`: Include the decompiler's internal syntax tree (JSON).
-    - `?style=[style_name]`: Apply a specific decompiler simplification style (e.g., `normalize`, `paramid`).
     - `?timeout=[seconds]`: Set a timeout for the decompilation process.
+    - `?style=[decompile|normalize|paramid|raw]`: decompiler simplification style (a real
+      decompiler setting; an unknown style answers 400).
+    - `?syntax_tree=true`: also return the decompiler's token tree in `result.syntaxTree`.
+    - `?with_addresses=true`: also return `result.addressMap` (`[{line, address}]`), the
+      decompiler line number mapped to the address of its first addressable token.
+    - `?start_line=`, `?end_line=`, `?max_lines=` are **not** server parameters: the plugin
+      always returns the whole function. Clients that offer a line window must slice the
+      response themselves (the CLI and the bridge do).
   ```json
   // Example Response Fragment (without syntax tree)
   "result": {
@@ -798,6 +811,110 @@ Run Ghidra scripts via the API, for multi-stage or batch operations (mass rename
     "error": null
   }
   ```
+
+## Decompile / Recompile Tooling
+
+- **`GET /functions/{address}/pcode`**: SSA P-code of the function (`?timeout=`). Also
+  `GET /functions/by-name/{name}/pcode`.
+  ```json
+  "result": { "function": { "address": "0x401000" }, "count": 42,
+              "operations": [ { "address": "0x401000", "order": 0, "op": "COPY",
+                                "output": { "size": 8, "register": "RAX" },
+                                "inputs": [ { "size": 8, "constant": 0 } ] } ] }
+  ```
+- **`GET /functions/{address}/struct-suggestions`**: candidate struct layouts inferred from
+  the pointer accesses of the function (`?timeout=`).
+  ```json
+  "result": { "function": { "name": "main", "address": "0x401000" },
+              "suggestions": [ { "base": "param_1", "totalSize": 24, "accesses": 9,
+                                 "fields": [ { "offset": 0, "size": 4, "accesses": 3, "typeHint": "uint" } ] } ] }
+  ```
+- **`POST /functions/{address}/patch`**: assemble replacement instructions.
+  - Body: `{ "assembly": "mov eax, 1", "dryRun": true }` (one instruction per line).
+  - A dry run assembles without touching the program and returns the exact bytes; applying
+    writes them in one transaction and re-creates the instructions, and the resulting domain
+    change invalidates the decompiler cache so the next decompile shows the new code.
+  ```json
+  "result": { "address": "0x401000", "assembly": "mov eax, 1",
+              "beforeHex": "554889e5", "afterHex": "b801000000", "length": 5, "applied": false }
+  ```
+- **`POST /functions/{address}/decompile/snapshot`**: remember the current decompilation.
+  The response carries the SHA-256 `hash` of the stored text, so a client can tell
+  "unchanged" from "changed" without diffing.
+- **`GET /functions/{address}/decompile/diff?context=3`**: diff a fresh decompilation against
+  the stored snapshot. Answers 404 `SNAPSHOT_NOT_FOUND` when no snapshot was taken.
+  ```json
+  "result": { "added": 1, "removed": 1, "changed": true, "previousTimestamp": 0,
+              "previousHash": "9f86d0…", "currentHash": "4b2277…",
+              "lines": [ { "type": "remove", "text": "  int x = 1;", "beforeLine": 12 },
+                         { "type": "add", "text": "  int x = 2;", "afterLine": 12 } ] }
+  ```
+- **Background decompilation** (no request has to stay open for a long decompile):
+  - `POST /functions/{address}/decompile/jobs?timeout=&style=&syntax_tree=&with_addresses=` → `202` `{ "jobId": "...", "status": "running" }`
+  - `GET /decompile/jobs/{jobId}` → `{ "jobId", "status": "running|cancelling|done|failed", "result"?, "error"? }`
+  - `POST /decompile/jobs/{jobId}/cancel`
+
+## Batch, Search, Undo
+
+- **`POST /batch`**: apply many edits in ONE transaction.
+  - Body: `{ "operations": [ { "op": "rename_function", "address": "0x401000", "new_name": "parse" } ], "stopOnError": true }`
+  - Operations: `rename_function`, `set_function_comment`, `set_function_signature`,
+    `create_function`, `delete_function`, `rename_data`, `set_data_type`, `rename_symbol`,
+    `delete_symbol`, `create_struct`, `add_struct_field`, `delete_struct`, `set_comment`,
+    `write_memory`.
+  - With `stopOnError` (default) the first failure rolls the whole batch back
+    (`rolledBack: true`); with `false` the batch keeps going and reports per-operation errors,
+    but Ghidra does not roll back a nested transaction independently, so an operation that
+    fails half-way can leave its partial change in the program. Use the default when
+    atomicity matters.
+  ```json
+  "result": { "applied": 2, "failed": 0, "rolledBack": false,
+              "results": [ { "index": 0, "op": "rename_function", "ok": true, "error": null, "result": { } } ] }
+  ```
+- **`GET /search?q=&kinds=&limit=`**: one query across `functions`, `symbols`, `strings`,
+  `comments` and `bytes`.
+  - Hits are **ranked**: an exact name match (100) beats a prefix (85), which beats a
+    substring (70), which beats a snippet-only match (50); byte hits score 60. A per-kind cap
+    of `max(10, limit / 2)` keeps one kind from filling the page, so a broad function match no
+    longer hides the string, symbol, comment and byte hits.
+  - `kinds` accepts a comma-separated value or repeated `?kinds=` parameters.
+  ```json
+  "result": { "query": "crypt", "kinds": ["functions"], "count": 1, "counts": { "function": 1 },
+              "hits": [ { "kind": "function", "name": "Crypto::init", "address": "0x401000",
+                          "snippet": "void Crypto::init(void)", "score": 70 } ] }
+  ```
+- **`GET /program/undo-state`**: `{ "canUndo", "canRedo", "undoName", "redoName", "undoStack", "redoStack" }`.
+  The undo stack entries are the transaction names our own services write ("Rename Function",
+  "Create Struct X"), which makes them a usable checkpoint list; Ghidra 11.x/12.x expose no
+  named-checkpoint API.
+- **`POST /program/undo?steps=1`** / **`POST /program/redo?steps=1`**.
+
+## Programs by id
+
+- **`GET /programs/{id}`**: `id` is `current`, a `programId` (`project:/path/file.bin`), a
+  project path, or a unique file name. The route is a wildcard, so ids containing `/` are sent
+  raw. An open program answers with the full snapshot; a program that is only in the project
+  answers with its file entry (`programId`, `project`, `isOpen`, ...).
+- **`DELETE /programs/{id}?force=true`**: close an open program. Answers
+  `409 PROGRAM_HAS_UNSAVED_CHANGES` without `force` and `404 PROGRAM_NOT_OPEN` when it is not
+  open.
+- **`GET /programs?project=&name_contains=&offset=&limit=`**: paginated; each item carries
+  `programId`, `project` and `isOpen`.
+
+## Optional authentication
+
+Set `-Dghidra.mcp.auth.token=<secret>` or `GHYDRA_AUTH_TOKEN` and every request must carry
+`Authorization: Bearer <secret>`; a missing or wrong token answers `401 UNAUTHORIZED` (the
+comparison is constant-time). With no token configured the API is as open as before.
+`OPTIONS` preflight requests are always allowed through, because a browser sends them
+without credentials by design; the request that follows still needs the token.
+
+## Pagination totals
+
+`meta.total` is the real number of matches for paginated collections, including
+`GET /memory/{address}/disassembly` and `GET /xrefs`, which used to publish the collection
+budget and therefore never emitted a `next` link. When a collection hits its hard cap
+(100 000 items) `meta.truncated` is `true` and `meta.total` is a lower bound.
 
 ## Design Considerations for AI Usage
 

@@ -202,26 +202,37 @@ def get_program(ctx, program_id):
 
 @project.command('delete-program')
 @click.option('--program-id', default='current', help='Program ID or "current"')
+@click.option('--force', is_flag=True, help='Close the program even when it has unsaved changes')
 @click.pass_context
-def delete_program(ctx, program_id):
-    """Delete/close program by ID or current."""
-    from urllib.parse import quote
+def delete_program(ctx, program_id, force):
+    """Close an open program by ID or current.
 
+    The program is closed, not removed from the project. A program with unsaved
+    changes is refused (409 PROGRAM_HAS_UNSAVED_CHANGES) unless --force is given;
+    save it first with 'ghydra project save-program'.
+
+    \b
+    Examples:
+        ghydra project delete-program --program-id current
+        ghydra project delete-program --program-id "MyProject:/malware.exe"
+    """
     client = ctx.obj['client']
     formatter = ctx.obj['formatter']
 
     try:
-        if program_id == 'current':
-            endpoint = 'programs/current'
-        else:
-            endpoint = f'programs/{quote(program_id, safe="")}'
+        # The plugin route is a wildcard, so a program id that contains "/" is sent
+        # as it is.
+        endpoint = 'programs/current' if program_id == 'current' else f'programs/{program_id}'
+        params = {'force': 'true'} if force else None
 
-        response = client.delete(endpoint)
+        response = client.delete(endpoint, params=params)
         output = formatter.format_simple_result(response)
         click.echo(output)
 
     except GhidraError as e:
         error_output = formatter.format_error(e)
+        if getattr(e, 'code', '') == 'PROGRAM_HAS_UNSAVED_CHANGES':
+            error_output += "\n[yellow]Save the program first, or retry with --force.[/yellow]"
         rich_echo(error_output, err=True)
         ctx.exit(1)
 
